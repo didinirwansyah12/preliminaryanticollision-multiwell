@@ -62,45 +62,99 @@ def _fmt(v, decimals=2):
         return str(v)
 
 
-def _pdf_table(data, widths=None, header=True, font_size=7.5, status_col=None):
-    tbl = Table(data, colWidths=widths, repeatRows=1 if header else 0, hAlign="LEFT")
-    style = [
-        ("FONTNAME", (0, 0), (-1, -1), "Helvetica"),
-        ("FONTSIZE", (0, 0), (-1, -1), font_size),
+def _cell_plain(value):
+    if value is None:
+        return ""
+    if hasattr(value, "getPlainText"):
+        return value.getPlainText()
+    return str(value)
+
+
+def _status_colors(text):
+    if "ENVELOPE OVERLAP" in text:
+        return colors.HexColor("#F4CCCC"), colors.HexColor("#C00000")
+    if "CRITICAL" in text:
+        return colors.HexColor("#FCE5CD"), colors.HexColor("#E69138")
+    if "CLOSE" in text:
+        return colors.HexColor("#FFF2CC"), colors.HexColor("#BF9000")
+    if "PRELIMINARY PASS" in text:
+        return colors.HexColor("#D9EAD3"), colors.HexColor("#38761D")
+    return None, None
+
+
+def _wrap_pdf_cell(value, style):
+    """Paragraph so every table cell wraps inside its column."""
+    if hasattr(value, "getPlainText") and not isinstance(value, str):
+        return value
+    text = "" if value is None else str(value)
+    text = (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\n", "<br/>")
+    )
+    return Paragraph(text, style)
+
+
+def _pdf_table(data, widths=None, header=True, font_size=7.5, status_col=None, tight=False):
+    """Table whose every cell wraps. Row height follows the wrapped text."""
+    page_width = 178 * mm
+    if widths:
+        total = sum(widths)
+        if total > page_width:
+            scale = page_width / float(total)
+            widths = [w * scale for w in widths]
+    leading = font_size if tight else font_size + 1.2
+    header_style = ParagraphStyle(
+        "PdfTableHeader",
+        fontName="Helvetica-Bold",
+        fontSize=font_size,
+        leading=leading,
+        textColor=colors.white,
+        alignment=TA_CENTER,
+    )
+    body_style = ParagraphStyle(
+        "PdfTableBody",
+        fontName="Helvetica",
+        fontSize=font_size,
+        leading=leading,
+        textColor=colors.HexColor("#1A1A1A"),
+        alignment=TA_CENTER,
+    )
+    wrapped = []
+    style_commands = [
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#B8B8B8")),
-        ("LEFTPADDING", (0, 0), (-1, -1), 4),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-        ("TOPPADDING", (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 1.0 if tight else 2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 1.0 if tight else 2),
+        ("TOPPADDING", (0, 0), (-1, -1), 0 if tight else 2),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0 if tight else 2),
     ]
     if header:
-        style += [
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2B2B2B")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ]
-    if status_col is not None and len(data) > 1:
-        for r in range(1, len(data)):
-            raw = data[r][status_col]
-            status = raw.getPlainText() if hasattr(raw, "getPlainText") else str(raw)
-            if "ENVELOPE OVERLAP" in status:
-                style += [("BACKGROUND", (status_col, r), (status_col, r), colors.HexColor("#F4CCCC")),
-                          ("TEXTCOLOR", (status_col, r), (status_col, r), colors.HexColor("#C00000")),
-                          ("FONTNAME", (status_col, r), (status_col, r), "Helvetica-Bold")]
-            elif "CRITICAL" in status:
-                style += [("BACKGROUND", (status_col, r), (status_col, r), colors.HexColor("#FCE5CD")),
-                          ("TEXTCOLOR", (status_col, r), (status_col, r), colors.HexColor("#E69138")),
-                          ("FONTNAME", (status_col, r), (status_col, r), "Helvetica-Bold")]
-            elif "CLOSE" in status:
-                style += [("BACKGROUND", (status_col, r), (status_col, r), colors.HexColor("#FFF2CC")),
-                          ("TEXTCOLOR", (status_col, r), (status_col, r), colors.HexColor("#BF9000")),
-                          ("FONTNAME", (status_col, r), (status_col, r), "Helvetica-Bold")]
-            elif "PRELIMINARY PASS" in status:
-                style += [("BACKGROUND", (status_col, r), (status_col, r), colors.HexColor("#D9EAD3")),
-                          ("TEXTCOLOR", (status_col, r), (status_col, r), colors.HexColor("#38761D")),
-                          ("FONTNAME", (status_col, r), (status_col, r), "Helvetica-Bold")]
-    tbl.setStyle(TableStyle(style))
+        style_commands.append(("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2B2B2B")))
+    for r, row in enumerate(data):
+        new_row = []
+        for c, cell in enumerate(row):
+            plain = _cell_plain(cell)
+            if header and r == 0:
+                new_row.append(_wrap_pdf_cell(plain, header_style))
+                continue
+            if status_col is not None and c == status_col:
+                fill, ink = _status_colors(plain)
+                if fill is not None:
+                    style_commands.append(("BACKGROUND", (c, r), (c, r), fill))
+                status_style = ParagraphStyle(
+                    f"PdfStatus{r}_{c}",
+                    parent=body_style,
+                    fontName="Helvetica-Bold",
+                    textColor=ink or body_style.textColor,
+                )
+                new_row.append(_wrap_pdf_cell(plain, status_style))
+            else:
+                new_row.append(_wrap_pdf_cell(plain, body_style))
+        wrapped.append(new_row)
+    tbl = Table(wrapped, colWidths=widths, repeatRows=1 if header else 0, hAlign="LEFT")
+    tbl.setStyle(TableStyle(style_commands))
     return tbl
 
 
@@ -441,13 +495,13 @@ def _plot_matplotlib_3d_error_envelope(uresult, selected, selected_well, color_m
     def _rings(df, color):
         if not show_rings or df is None or df.empty:
             return
-        path = interpolated_uncertainty_path(df, step_md=150.0)
+        path = interpolated_uncertainty_path(df, step_md=80.0)
         if path is None or path.empty:
             return
         for _, row in path.iterrows():
             _plot_ellipse_ring(
-                ax, error_ellipse_from_row(row, n_points=18),
-                surface_e, surface_n, surface_z, color, 0.6, 0.35,
+                ax, error_ellipse_from_row(row, n_points=28),
+                surface_e, surface_n, surface_z, color, 2.4, 0.95,
             )
 
     for well, odf in offset_ref.groupby("Well"):
@@ -473,7 +527,26 @@ def _plot_matplotlib_3d_error_envelope(uresult, selected, selected_well, color_m
     oy = float(selected["Offset Y"] - surface_n)
     oz = float(selected["Offset Z"] - surface_z)
     ax.plot([nx, ox], [ny, oy], [nz, oz], color="#111111", linewidth=2.2, linestyle="--", label="Critical Separation")
-    ax.scatter([nx, ox], [ny, oy], [nz, oz], color="#111111", s=24)
+    ax.scatter([nx, ox], [ny, oy], [nz, oz], color="#111111", s=36, zorder=5)
+    # Frame the critical pair so the error ellipses occupy the page, not a few pixels
+    # of a 2,500 m depth axis.
+    cx = 0.5 * (nx + ox)
+    cy = 0.5 * (ny + oy)
+    cz = 0.5 * (nz + oz)
+    reach = max(
+        abs(nx - ox), abs(ny - oy), abs(nz - oz),
+        8.0 * max(
+            float(selected.get("New Well Azimuth Error (m)", 0.0)),
+            float(selected.get("Offset Well Azimuth Error (m)", 0.0)),
+            float(selected.get("New Well Inclination Error (m)", 0.0)),
+            float(selected.get("Offset Well Inclination Error (m)", 0.0)),
+            20.0,
+        ),
+        220.0,
+    )
+    ax.set_xlim(cx - reach, cx + reach)
+    ax.set_ylim(cy - reach, cy + reach)
+    ax.set_zlim(cz - reach, cz + reach)
 
     new_row = {
         "X": float(selected["New X"]), "Y": float(selected["New Y"]), "Z": float(selected["New Z"]),
@@ -487,16 +560,16 @@ def _plot_matplotlib_3d_error_envelope(uresult, selected, selected_well, color_m
         "Azimuth Error": float(selected["Offset Well Azimuth Error (m)"]),
         "Inclination Error": float(selected["Offset Well Inclination Error (m)"]),
     }
-    _plot_ellipse_ring(ax, error_ellipse_from_row(new_row, n_points=36), surface_e, surface_n, surface_z, "#ff4b4b", 2.0, 1.0)
+    _plot_ellipse_ring(ax, error_ellipse_from_row(new_row, n_points=48), surface_e, surface_n, surface_z, "#9b0000", 4.0, 1.0)
     _plot_ellipse_ring(
-        ax, error_ellipse_from_row(off_row, n_points=36),
-        surface_e, surface_n, surface_z, color_map.get(selected_well, "#999999"), 2.0, 1.0,
+        ax, error_ellipse_from_row(off_row, n_points=48),
+        surface_e, surface_n, surface_z, "#0b3d91", 4.0, 1.0,
     )
 
     ax.set_xlabel("ΔEasting (m)")
     ax.set_ylabel("ΔNorthing (m)")
     ax.set_zlabel("ΔElevation (m)")
-    ax.set_title("3D VIEW — PRELIMINARY ANTI-COLLISION WITH ERROR ENVELOPE", fontweight="bold")
+    ax.set_title("3D VIEW — ANTI COLLISION WITH ERROR ENVELOPE", fontweight="bold")
     ax.legend(fontsize=7, loc="upper left")
     fig.tight_layout()
     return fig
@@ -615,7 +688,13 @@ def _plot_ctc_sf_combined(phase3_details, color_map):
     ax_ctc.set_title("CENTER-TO-CENTER DISTANCE", fontweight="bold", fontsize=11)
     ax_ctc.set_xlabel("New Well MD (m)", fontsize=9)
     ax_ctc.set_ylabel("CtC (m)", fontsize=9)
-    ax_ctc.set_ylim(0, _plot_ymax(df["Center Distance (m)"], 100))
+    ax_ctc.set_ylim(0, 150)
+    if float(ctc_row["Center Distance (m)"]) > 150:
+        ax_ctc.text(
+            0.98, 0.92,
+            f"Min CtC = {float(ctc_row['Center Distance (m)']):.2f} m\n(above the 150 m scale)",
+            transform=ax_ctc.transAxes, ha="right", va="top", fontsize=8, fontweight="bold",
+        )
     ax_ctc.grid(True, linestyle=":", alpha=0.6)
     ax_ctc.legend(fontsize=7, ncol=2, loc="upper center")
 
@@ -717,6 +796,7 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
     story.append(Spacer(1, 8*mm))
     story.append(Paragraph(f"<b>New Well:</b> {new_well_name}", styles["ReportSub"]))
     story.append(Paragraph(f"<b>Project / Field:</b> {field}", styles["ReportSub"]))
+    story.append(Paragraph(f"<b>Client Name:</b> {client}", styles["ReportSub"]))
     story.append(Paragraph(f"<b>Location:</b> {location}", styles["ReportSub"]))
     story.append(Spacer(1, 25*mm))
     story.append(Paragraph(f"Prepared by: {prepared}", styles["ReportSub"]))
@@ -815,8 +895,8 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
     ))
     unc = [
         ["Well Type", "Azimuth Error Rate", "Inclination Error Rate"],
-        ["Offset Wells", f"{_fmt(project.get('offset_rate_azi', 21.0))} m / 1000 m MD", f"{_fmt(project.get('offset_rate_inc', 13.0))} m / 1000 m MD"],
-        ["New Well", f"{_fmt(project.get('new_rate_azi', 21.0))} m / 1000 m MD", f"{_fmt(project.get('new_rate_inc', 13.0))} m / 1000 m MD"],
+        ["Offset Wells", f"{_fmt(project.get('offset_rate_azi', 15.0))} m / 1000 m MD", f"{_fmt(project.get('offset_rate_inc', 10.0))} m / 1000 m MD"],
+        ["New Well", f"{_fmt(project.get('new_rate_azi', 15.0))} m / 1000 m MD", f"{_fmt(project.get('new_rate_inc', 10.0))} m / 1000 m MD"],
     ]
     story.append(_pdf_table(unc, widths=[55*mm, 55*mm, 55*mm], font_size=8.5))
     story.append(Spacer(1, 4*mm))
@@ -869,16 +949,7 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
         critical_full = critical.to_dict()
         critical_full.update({"New X": new_x, "Offset X": off_x, "New Y": new_y, "Offset Y": off_y, "New Z": new_z, "Offset Z": off_z})
         if all(np.isfinite(float(critical_full.get(k, np.nan))) for k in ["New X","Offset X","New Y","Offset Y","New Z","Offset Z"]):
-            # 6.1 — trajectory-only 3D view remains the original Matplotlib figure.
-            # This does not require Kaleido.
-            trajectory_only = _plot_static_3d(
-                uncertainty_result, critical_full, cmap,
-                surface_e, surface_n, surface_z
-            )
-            story.append(_figure_to_rl(trajectory_only, width_mm=165))
-            story.append(Spacer(1, 4*mm))
-
-            # 6.2 — error-envelope 3D view. Matplotlib is the default so the
+            # Only the error-envelope 3D view. Matplotlib is the default so the
             # report does not need Chrome. Kaleido is used only when
             # PDF_USE_KALEIDO=1 and the export actually succeeds.
             show_rings = True
@@ -920,17 +991,17 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
     ]
     d = phase3_summary[detail_cols].copy()
     header_map = {
-        "Offset Well": "Offset<br/>Well",
-        "TVDSS (m)": "TVDSS<br/>(m)",
-        "New Well MD (m)": "New Well MD<br/>(m)",
-        "Offset Well MD (m)": "Offset Well MD<br/>(m)",
-        "Center Distance (m)": "Center-to-Center<br/>Distance (m)",
-        "New Well Error Radius (m)": "New Well<br/>Error Radius (m)",
-        "Offset Well Error Radius (m)": "Offset Well<br/>Error Radius (m)",
-        "Separation Factor": "Separation<br/>Factor",
-        "Screening Status": "Screening<br/>Status",
+        "Offset Well": "Offset Well",
+        "TVDSS (m)": "TVDSS (m)",
+        "New Well MD (m)": "New Well MD (m)",
+        "Offset Well MD (m)": "Offset Well MD (m)",
+        "Center Distance (m)": "Center-to-Center Distance (m)",
+        "New Well Error Radius (m)": "New Well Error Radius (m)",
+        "Offset Well Error Radius (m)": "Offset Well Error Radius (m)",
+        "Separation Factor": "Separation Factor",
+        "Screening Status": "Screening Status",
     }
-    data = [[Paragraph(header_map[c], styles["TableHeaderWrap"]) for c in detail_cols]]
+    data = [[header_map[c] for c in detail_cols]]
     for _, r in d.iterrows():
         status = _normalize_screening_status(r["Screening Status"])
         data.append([
@@ -979,7 +1050,7 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
             for _, r in p3_detailed[cols].iterrows():
                 rows.append([_fmt(r[c]) if isinstance(r[c], (int,float,np.integer,np.floating)) else str(r[c]) for c in cols])
             widths = [15*mm] * len(cols)
-            story.append(_pdf_table(rows, widths=widths, font_size=5.0))
+            story.append(_pdf_table(rows, widths=widths, font_size=5.0, tight=True))
 
         if not result.empty:
             story.append(Spacer(1, 5*mm))
@@ -990,7 +1061,7 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
             for _, r in result[cols].iterrows():
                 rows.append([_fmt(r[c]) if isinstance(r[c], (int,float,np.integer,np.floating)) else str(r[c]) for c in cols])
             widths = [18*mm] + [15*mm] * (len(cols)-1)
-            story.append(_pdf_table(rows, widths=widths, font_size=5.0))
+            story.append(_pdf_table(rows, widths=widths, font_size=5.0, tight=True))
 
     def _draw_header_footer(canvas, page_count):
         if canvas._pageNumber == 1:
@@ -1127,16 +1198,16 @@ WORK_DEFAULTS = {
     "p3_td_mode": "Automatic Standdown Depth (Nearest 30m Multiple after Target Depth)",
     "p3_custom_td": 3030.0,
     "p3_design_well": "",
-    "offset_rate_azi": 21.0,
-    "offset_rate_inc": 13.0,
-    "new_rate_azi": 21.0,
-    "new_rate_inc": 13.0,
+    "offset_rate_azi": 15.0,
+    "offset_rate_inc": 10.0,
+    "new_rate_azi": 15.0,
+    "new_rate_inc": 10.0,
     "project_field": "KKI Make-up Well Patuha 2026",
-    "project_client": "",
+    "project_client": "Geo Dipa Energi",
     "project_location": "Patuha, West Java",
     "project_prepared": "Rigsis Drilling Team",
     "project_new_well": "PTH-V-7D",
-    "project_report_no": "3",
+    "project_report_no": "1",
     "project_revision": "0",
     "include_survey_attachment": True,
 }
@@ -1842,10 +1913,10 @@ if wells:
     if st.session_state.pop("saved_phase3", False) and offsets:
         try:
             run_phase3_screening(
-                st.session_state.get("offset_rate_azi", 21.0),
-                st.session_state.get("offset_rate_inc", 13.0),
-                st.session_state.get("new_rate_azi", 21.0),
-                st.session_state.get("new_rate_inc", 13.0),
+                st.session_state.get("offset_rate_azi", 15.0),
+                st.session_state.get("offset_rate_inc", 10.0),
+                st.session_state.get("new_rate_azi", 15.0),
+                st.session_state.get("new_rate_inc", 10.0),
             )
         except Exception as exc:
             st.error(f"Saved anti-collision could not be rerun: {exc}")
@@ -2349,21 +2420,21 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
         st.markdown("**OFFSET WELL UNCERTAINTY**")
         st.markdown("**Azimuth Error Rate**")
         offset_rate_azi = remembered_number(
-            "Rate (m / 1000 m MD)", "offset_rate_azi", 21.0, min_value=0.0, step=0.5,
+            "Rate (m / 1000 m MD)", "offset_rate_azi", 15.0, min_value=0.0, step=0.5,
         )
         st.markdown("**Inclination Error Rate**")
         offset_rate_inc = remembered_number(
-            "Rate (m / 1000 m MD)", "offset_rate_inc", 13.0, min_value=0.0, step=0.5,
+            "Rate (m / 1000 m MD)", "offset_rate_inc", 10.0, min_value=0.0, step=0.5,
         )
     with col2:
         st.markdown("**NEW WELL UNCERTAINTY**")
         st.markdown("**Azimuth Error Rate**")
         new_rate_azi = remembered_number(
-            "Rate (m / 1000 m MD)", "new_rate_azi", 21.0, min_value=0.0, step=0.5,
+            "Rate (m / 1000 m MD)", "new_rate_azi", 15.0, min_value=0.0, step=0.5,
         )
         st.markdown("**Inclination Error Rate**")
         new_rate_inc = remembered_number(
-            "Rate (m / 1000 m MD)", "new_rate_inc", 13.0, min_value=0.0, step=0.5,
+            "Rate (m / 1000 m MD)", "new_rate_inc", 10.0, min_value=0.0, step=0.5,
         )
 
     st.caption(
@@ -2919,12 +2990,12 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
                 pi1, pi2 = st.columns(2)
                 with pi1:
                     project_field = remembered_text("Project / Field Name", "project_field", "KKI Make-up Well Patuha 2026")
-                    project_client = remembered_text("Client / Company", "project_client", "")
+                    project_client = remembered_text("Client / Company", "project_client", "Geo Dipa Energi")
                     project_location = remembered_text("Location", "project_location", "Patuha, West Java")
                 with pi2:
                     project_prepared = remembered_text("Prepared By", "project_prepared", "Rigsis Drilling Team")
                     project_new_well = remembered_text("New Well Name", "project_new_well", "PTH-V-7D")
-                    project_report_no = remembered_text("Report Number", "project_report_no", "3")
+                    project_report_no = remembered_text("Report Number", "project_report_no", "1")
                     project_revision = remembered_text("Revision", "project_revision", "0")
 
             include_survey_attachment = remembered_checkbox(
@@ -2945,10 +3016,10 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
                         "report_number": project_report_no,
                         "revision": project_revision,
                         "new_well": project_new_well,
-                        "offset_rate_azi": st.session_state.get("offset_rate_azi", 21.0),
-                        "offset_rate_inc": st.session_state.get("offset_rate_inc", 13.0),
-                        "new_rate_azi": st.session_state.get("new_rate_azi", 21.0),
-                        "new_rate_inc": st.session_state.get("new_rate_inc", 13.0),
+                        "offset_rate_azi": st.session_state.get("offset_rate_azi", 15.0),
+                        "offset_rate_inc": st.session_state.get("offset_rate_inc", 10.0),
+                        "new_rate_azi": st.session_state.get("new_rate_azi", 15.0),
+                        "new_rate_inc": st.session_state.get("new_rate_inc", 10.0),
                         "ground_level": p3_saved_inputs.get("Ground Level (mASL)", "—"),
                         "rig_elevation": p3_saved_inputs.get("Rig Elevation (m)", "—"),
                         "rkb_elevation": p3_saved_inputs.get("RKB Elevation (mASL)", "—"),
