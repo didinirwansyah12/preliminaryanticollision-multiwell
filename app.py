@@ -104,7 +104,7 @@ def _pdf_table(data, widths=None, header=True, font_size=7.5, status_col=None, t
         if total > page_width:
             scale = page_width / float(total)
             widths = [w * scale for w in widths]
-    leading = font_size if tight else font_size + 1.2
+    leading = font_size + 1.2
     header_style = ParagraphStyle(
         "PdfTableHeader",
         fontName="Helvetica-Bold",
@@ -119,19 +119,24 @@ def _pdf_table(data, widths=None, header=True, font_size=7.5, status_col=None, t
         fontSize=font_size,
         leading=leading,
         textColor=colors.HexColor("#1A1A1A"),
-        alignment=TA_CENTER,
+        alignment=TA_LEFT,
     )
     wrapped = []
+    # Attachment tables use a little more padding so text does not sit on the rules.
+    pad_x = 2
+    pad_y = 2.5 if tight else 2
     style_commands = [
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#B8B8B8")),
-        ("LEFTPADDING", (0, 0), (-1, -1), 1.0 if tight else 2),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 1.0 if tight else 2),
-        ("TOPPADDING", (0, 0), (-1, -1), 0 if tight else 2),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 0 if tight else 2),
+        ("LEFTPADDING", (0, 0), (-1, -1), pad_x),
+        ("RIGHTPADDING", (0, 0), (-1, -1), pad_x),
+        ("TOPPADDING", (0, 0), (-1, -1), pad_y),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), pad_y),
     ]
     if header:
         style_commands.append(("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2B2B2B")))
+        style_commands.append(("VALIGN", (0, 0), (-1, 0), "MIDDLE"))
+        style_commands.append(("ALIGN", (0, 0), (-1, 0), "CENTER"))
     for r, row in enumerate(data):
         new_row = []
         for c, cell in enumerate(row):
@@ -528,25 +533,6 @@ def _plot_matplotlib_3d_error_envelope(uresult, selected, selected_well, color_m
     oz = float(selected["Offset Z"] - surface_z)
     ax.plot([nx, ox], [ny, oy], [nz, oz], color="#111111", linewidth=2.2, linestyle="--", label="Critical Separation")
     ax.scatter([nx, ox], [ny, oy], [nz, oz], color="#111111", s=36, zorder=5)
-    # Frame the critical pair so the error ellipses occupy the page, not a few pixels
-    # of a 2,500 m depth axis.
-    cx = 0.5 * (nx + ox)
-    cy = 0.5 * (ny + oy)
-    cz = 0.5 * (nz + oz)
-    reach = max(
-        abs(nx - ox), abs(ny - oy), abs(nz - oz),
-        8.0 * max(
-            float(selected.get("New Well Azimuth Error (m)", 0.0)),
-            float(selected.get("Offset Well Azimuth Error (m)", 0.0)),
-            float(selected.get("New Well Inclination Error (m)", 0.0)),
-            float(selected.get("Offset Well Inclination Error (m)", 0.0)),
-            20.0,
-        ),
-        220.0,
-    )
-    ax.set_xlim(cx - reach, cx + reach)
-    ax.set_ylim(cy - reach, cy + reach)
-    ax.set_zlim(cz - reach, cz + reach)
 
     new_row = {
         "X": float(selected["New X"]), "Y": float(selected["New Y"]), "Z": float(selected["New Z"]),
@@ -566,6 +552,16 @@ def _plot_matplotlib_3d_error_envelope(uresult, selected, selected_well, color_m
         surface_e, surface_n, surface_z, "#0b3d91", 4.0, 1.0,
     )
 
+    # Default camera and data limits, with a small margin around every well and ring.
+    ax.autoscale_view()
+    for get_lim, set_lim in (
+        (ax.get_xlim, ax.set_xlim),
+        (ax.get_ylim, ax.set_ylim),
+        (ax.get_zlim, ax.set_zlim),
+    ):
+        lo, hi = get_lim()
+        pad = max((hi - lo) * 0.04, 1.0)
+        set_lim(lo - pad, hi + pad)
     ax.set_xlabel("ΔEasting (m)")
     ax.set_ylabel("ΔNorthing (m)")
     ax.set_zlabel("ΔElevation (m)")
@@ -688,11 +684,11 @@ def _plot_ctc_sf_combined(phase3_details, color_map):
     ax_ctc.set_title("CENTER-TO-CENTER DISTANCE", fontweight="bold", fontsize=11)
     ax_ctc.set_xlabel("New Well MD (m)", fontsize=9)
     ax_ctc.set_ylabel("CtC (m)", fontsize=9)
-    ax_ctc.set_ylim(0, 150)
-    if float(ctc_row["Center Distance (m)"]) > 150:
+    ax_ctc.set_ylim(0, 100)
+    if float(ctc_row["Center Distance (m)"]) > 100:
         ax_ctc.text(
             0.98, 0.92,
-            f"Min CtC = {float(ctc_row['Center Distance (m)']):.2f} m\n(above the 150 m scale)",
+            f"Min CtC = {float(ctc_row['Center Distance (m)']):.2f} m\n(above the 100 m scale)",
             transform=ax_ctc.transAxes, ha="right", va="top", fontsize=8, fontweight="bold",
         )
     ax_ctc.grid(True, linestyle=":", alpha=0.6)
@@ -863,8 +859,6 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
         ]
         if project.get("trajectory_source"):
             traj.insert(1, ["Trajectory source", str(project["trajectory_source"])])
-        if project.get("profile"):
-            traj.append(["Profile", str(project["profile"])])
         if project.get("dor") not in (None, "", "—"):
             traj.append(["Drop rate (DOR)", f"{_fmt(project.get('dor'))} deg/30m"])
         if project.get("final_inc") not in (None, "", "—"):
