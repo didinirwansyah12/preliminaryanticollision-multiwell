@@ -161,12 +161,7 @@ def _plot_plan_new_vs_offset(offset_result, p3_detailed, color_map, surface_e, s
 
 
 def _plot_static_3d(uresult, critical_row, color_map, surface_e, surface_n, surface_z):
-    """Static trajectory-only 3D view for PDF report (Matplotlib).
-
-    This intentionally remains independent from Kaleido. The trajectory-only
-    report figure keeps the original Matplotlib implementation, while the
-    error-envelope figure below is exported from the Phase 3 Plotly figure.
-    """
+    """Static trajectory-only 3D view for the PDF report (Matplotlib)."""
     fig = plt.figure(figsize=(8.5, 7.0))
     ax = fig.add_subplot(111, projection="3d")
 
@@ -415,35 +410,122 @@ def _plot_plotly_3d_anti_collision(uresult, selected, selected_well, color_map,
     return fig
 
 
-def _ensure_plotly_chrome():
-    """Make sure Kaleido can find a browser before exporting a figure.
-
-    Kaleido 1.x does not ship Chrome. Community Cloud installs packages.txt
-    with apt-get, and that step fails the whole deploy when Debian's security
-    Release file is expired, so Chromium is not installed that way. Kaleido
-    downloads Chrome the first time a report is exported if none is present.
-    """
-    from choreographer.browsers.chromium import Chromium
-
-    if Chromium.find_browser(skip_local=False):
+def _plot_ellipse_ring(ax, points, surface_e, surface_n, surface_z, color, linewidth, alpha):
+    if not points:
         return
-    import kaleido
-    kaleido.get_chrome_sync()
+    ax.plot(
+        [p[0] - surface_e for p in points],
+        [p[1] - surface_n for p in points],
+        [p[2] - surface_z for p in points],
+        color=color,
+        linewidth=linewidth,
+        alpha=alpha,
+    )
+
+
+def _plot_matplotlib_3d_error_envelope(uresult, selected, selected_well, color_map,
+                                      surface_e, surface_n, surface_z, show_rings=True):
+    """Static 3D anti-collision view with uncertainty rings for the PDF.
+
+    Same local coordinates and critical pair as the interactive Plotly view.
+    Rings are the positional-error ellipses along each well, drawn with
+    Matplotlib so the report does not need Chrome or Kaleido.
+    """
+    from trajectory import error_ellipse_from_row
+
+    fig = plt.figure(figsize=(8.5, 7.2))
+    ax = fig.add_subplot(111, projection="3d")
+    new_ref = uresult[uresult["Well"].astype(str).str.strip().str.lower() == "new well"].copy()
+    offset_ref = uresult[uresult["Well"].astype(str).str.strip().str.lower() != "new well"].copy()
+
+    def _rings(df, color):
+        if not show_rings or df is None or df.empty:
+            return
+        path = interpolated_uncertainty_path(df, step_md=150.0)
+        if path is None or path.empty:
+            return
+        for _, row in path.iterrows():
+            _plot_ellipse_ring(
+                ax, error_ellipse_from_row(row, n_points=18),
+                surface_e, surface_n, surface_z, color, 0.6, 0.35,
+            )
+
+    for well, odf in offset_ref.groupby("Well"):
+        odf = odf.sort_values("MD")
+        color = color_map.get(str(well), "#999999")
+        ax.plot(
+            odf["X"] - surface_e, odf["Y"] - surface_n, odf["Z"] - surface_z,
+            linewidth=1.6, color=color, label=str(well),
+        )
+        _rings(odf, color)
+
+    new_plot = new_ref.sort_values("MD")
+    ax.plot(
+        new_plot["X"] - surface_e, new_plot["Y"] - surface_n, new_plot["Z"] - surface_z,
+        linewidth=2.6, color="#ff4b4b", label="New Well",
+    )
+    _rings(new_plot, "#ff4b4b")
+
+    nx = float(selected["New X"] - surface_e)
+    ny = float(selected["New Y"] - surface_n)
+    nz = float(selected["New Z"] - surface_z)
+    ox = float(selected["Offset X"] - surface_e)
+    oy = float(selected["Offset Y"] - surface_n)
+    oz = float(selected["Offset Z"] - surface_z)
+    ax.plot([nx, ox], [ny, oy], [nz, oz], color="#111111", linewidth=2.2, linestyle="--", label="Critical Separation")
+    ax.scatter([nx, ox], [ny, oy], [nz, oz], color="#111111", s=24)
+
+    new_row = {
+        "X": float(selected["New X"]), "Y": float(selected["New Y"]), "Z": float(selected["New Z"]),
+        "_tx": float(selected["New TX"]), "_ty": float(selected["New TY"]), "_tz": float(selected["New TZ"]),
+        "Azimuth Error": float(selected["New Well Azimuth Error (m)"]),
+        "Inclination Error": float(selected["New Well Inclination Error (m)"]),
+    }
+    off_row = {
+        "X": float(selected["Offset X"]), "Y": float(selected["Offset Y"]), "Z": float(selected["Offset Z"]),
+        "_tx": float(selected["Offset TX"]), "_ty": float(selected["Offset TY"]), "_tz": float(selected["Offset TZ"]),
+        "Azimuth Error": float(selected["Offset Well Azimuth Error (m)"]),
+        "Inclination Error": float(selected["Offset Well Inclination Error (m)"]),
+    }
+    _plot_ellipse_ring(ax, error_ellipse_from_row(new_row, n_points=36), surface_e, surface_n, surface_z, "#ff4b4b", 2.0, 1.0)
+    _plot_ellipse_ring(
+        ax, error_ellipse_from_row(off_row, n_points=36),
+        surface_e, surface_n, surface_z, color_map.get(selected_well, "#999999"), 2.0, 1.0,
+    )
+
+    ax.set_xlabel("ΔEasting (m)")
+    ax.set_ylabel("ΔNorthing (m)")
+    ax.set_zlabel("ΔElevation (m)")
+    ax.set_title("3D VIEW — PRELIMINARY ANTI-COLLISION WITH ERROR ENVELOPE", fontweight="bold")
+    ax.legend(fontsize=7, loc="upper left")
+    fig.tight_layout()
+    return fig
 
 
 def _plotly_figure_to_rl(fig, width_mm=165):
-    """Export a Plotly figure to PNG for embedding in the PDF report."""
-    _ensure_plotly_chrome()
-    buf = io.BytesIO()
-    fig.write_image(buf, format="png", scale=2)
-    buf.seek(0)
-    img = RLImage(buf)
-    img.drawWidth = width_mm * mm
-    from PIL import Image as PILImage
-    with PILImage.open(buf) as im:
-        w, h = im.size
-    img.drawHeight = img.drawWidth * h / w
-    return img
+    """Optional Kaleido export. Returns None when Chrome cannot render the figure.
+
+    The PDF does not call this unless ``PDF_USE_KALEIDO`` is set. A missing
+    browser, a missing library, or Kaleido itself not being installed must not
+    raise into report generation.
+    """
+    try:
+        buf = io.BytesIO()
+        fig.write_image(buf, format="png", scale=2)
+        buf.seek(0)
+        if buf.getbuffer().nbytes < 32:
+            return None
+        img = RLImage(buf)
+        img.drawWidth = width_mm * mm
+        from PIL import Image as PILImage
+        with PILImage.open(buf) as im:
+            w, h = im.size
+        if w <= 0 or h <= 0:
+            return None
+        img.drawHeight = img.drawWidth * h / w
+        return img
+    except Exception:
+        return None
 
 def _plot_ymax(values, floor, *, focus="max"):
     """Keep the usual 0–floor scale, and open it only when the data needs more room.
@@ -796,14 +878,31 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
             story.append(_figure_to_rl(trajectory_only, width_mm=165))
             story.append(Spacer(1, 4*mm))
 
-            # 6.2 — error-envelope 3D view uses the Phase 3 Plotly figure
-            # and Kaleido for PNG export to the PDF.
-            report_3d = _plot_plotly_3d_anti_collision(
+            # 6.2 — error-envelope 3D view. Matplotlib is the default so the
+            # report does not need Chrome. Kaleido is used only when
+            # PDF_USE_KALEIDO=1 and the export actually succeeds.
+            show_rings = True
+            try:
+                show_rings = bool(st.session_state.get("show_error_ellipse_rings", True))
+            except Exception:
+                show_rings = True
+            envelope = _plot_matplotlib_3d_error_envelope(
                 uncertainty_result, critical_full, crit_well, cmap,
-                surface_e, surface_n, surface_z,
-                show_rings=st.session_state.get("show_error_ellipse_rings", True),
+                surface_e, surface_n, surface_z, show_rings=show_rings,
             )
-            story.append(_plotly_figure_to_rl(report_3d, width_mm=165))
+            envelope_image = _figure_to_rl(envelope, width_mm=165)
+            if os.environ.get("PDF_USE_KALEIDO", "").strip().lower() in {"1", "true", "yes"}:
+                try:
+                    plotly_3d = _plot_plotly_3d_anti_collision(
+                        uncertainty_result, critical_full, crit_well, cmap,
+                        surface_e, surface_n, surface_z, show_rings=show_rings,
+                    )
+                    kaleido_image = _plotly_figure_to_rl(plotly_3d, width_mm=165)
+                    if kaleido_image is not None:
+                        envelope_image = kaleido_image
+                except Exception:
+                    pass
+            story.append(envelope_image)
 
     # 7. CtC & SF Results
     story.append(PageBreak())
