@@ -7,8 +7,8 @@ This is a preliminary assessment. It does not replace a detailed directional-dri
 ## Flow
 
 1. **Upload all wells** in one Excel file. Use **Download Excel Template** for the blank sheets.
-2. **Calculate all well trajectories.** Every survey is run with the minimum-curvature method. A well that has a Design row is planned as a J-type or S-type instead, including a nudge when that row asks for one.
-3. **Choose the subject well** and its **offset wells**. Offsets default to every other uploaded well. Change the selection any time.
+2. **Calculate all well trajectories.** Every survey is run with the minimum-curvature method.
+3. **Choose the subject well** and its **offset wells**. The two selectors sit side by side. Under the subject well, Well Summary shows that well's TD (MD and TVD) and its maximum inclination, using the updated trajectory after an edit. Offsets default to every other uploaded well. Search filters the offset list by name. **Select All** and **Deselect All** change only the names that match the search; selections hidden by the search stay as they are. The subject well is never an offset.
 4. **Run anti-collision** for that subject well against the chosen offsets. Uncertainty, separation factor, ellipses, and the CtC / SF plots are the same screen as before. In those plots, **New Well** means the subject well.
 5. **Edit a well** when you want a new trajectory. Pick the well, change its surface point, target, and design parameters, then **Recalculate this well**. The new path is stored as that well's updated version. Run anti-collision again to use it. **Restore uploaded version** puts the original survey or design back.
 6. **Download surveys for all wells.** Edited wells are written from their updated trajectory. The workbook can be uploaded again in step 1.
@@ -24,18 +24,12 @@ Same columns as the original offset-well upload.
 | --- | --- | --- |
 | `Well_Header` | Well, X, Y, Z | X is Easting (m), Y is Northing (m), Z is surface elevation (mASL) |
 | `Survey` | Well, MD, Inclination, Azimuth | Minimum-curvature input. One block of stations per well |
-| `Design` | optional | Plans that well. If a well is listed here, the design is used instead of its survey |
-| `Summary` | written on download | Review only. Ignored on upload |
 
-Design columns:
+The downloadable template has only those two sheets. If an older workbook still contains a `Design` sheet, upload ignores it and does not fail. A `Summary` sheet, written when you download all surveys, is for review and is also ignored on upload.
 
-`Well`, `Profile` (`J-Type` or `S-Type`), `Ground`, `Rig`, `Target_N`, `Target_E`, `Target_Z`, `Method`, `KOP`, `Inclination`, `BUR`, `DOR`, `Final_Inc`, `Nudge`, `Nudge_MD`, `Nudge_Azi`, `Nudge_Inc`, `Nudge_BUR`, `TD_Mode`, `Custom_TD`.
+J-type, S-type, and nudge paths are set in **Edit a well**, not in the workbook. `Ground` + `Rig` there is the RKB elevation. Header Z is the surface elevation used for an uploaded survey.
 
-`Method` is `KOP + Inclination`, `KOP + BUR`, or `Inclination + BUR`. Leave the value that method solves blank. S-type also needs `DOR` and `Final_Inc` (inclination after the drop; `0` lands vertically). `Nudge` is `Yes` or `No`. `TD_Mode` is `Automatic` or `Custom`.
-
-`Ground` + `Rig` is the RKB elevation used as the TVD datum. If Ground is blank, header Z is used and rig elevation is 0.
-
-A sample workbook is in `sample_data/multiwell_sample.xlsx` (two surveyed offsets, one J-type subject, one S-type well).
+A sample workbook is in `sample_data/multiwell_sample.xlsx` (four surveyed wells: OFFSET-1, OFFSET-2, SUBJECT-J, and WELL-S).
 
 ## What the screen still does
 
