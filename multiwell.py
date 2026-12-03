@@ -5,9 +5,10 @@ The Excel contract matches the original offset-well upload:
 * ``Well_Header`` — Well, X (easting, m), Y (northing, m), Z (surface elevation, mASL)
 * ``Survey`` — Well, MD, Inclination, Azimuth
 
-An optional ``Design`` sheet plans a well with the J-type, S-type, or nudge
-designer instead of an uploaded survey. A ``Summary`` sheet is written for
-review and is ignored on upload.
+Initial upload uses those two sheets only. A ``Design`` sheet in an older
+workbook is ignored. A ``Summary`` sheet is written on download for review
+and is ignored on upload. J-type, S-type, and nudge designs are edited in
+the app, then stored as survey stations.
 """
 
 from __future__ import annotations
@@ -26,15 +27,6 @@ from trajectory import (
     trajectory_geometry,
 )
 
-
-DESIGN_COLUMNS = [
-    "Well", "Profile", "Ground", "Rig",
-    "Target_N", "Target_E", "Target_Z",
-    "Method", "KOP", "Inclination", "BUR",
-    "DOR", "Final_Inc",
-    "Nudge", "Nudge_MD", "Nudge_Azi", "Nudge_Inc", "Nudge_BUR",
-    "TD_Mode", "Custom_TD",
-]
 
 _DESIGN_ALIASES = {
     "well": "well",
@@ -163,10 +155,13 @@ def _read_sheet(source, sheet_name):
 
 
 def read_workbook(source):
-    """Return ``(header, survey, design)`` from an offset-well workbook."""
+    """Return ``(header, survey, None)`` from an offset-well workbook.
+
+    A ``Design`` sheet is not part of the input. If an older file still has
+    one, it is left unread so a missing or unusual sheet cannot fail the upload.
+    """
     header = _read_sheet(source, "Well_Header")
     survey = _read_sheet(source, "Survey")
-    design = _read_sheet(source, "Design")
     if header is None:
         raise ValueError("Workbook is missing the Well_Header sheet.")
     missing = [c for c in ("Well", "X", "Y", "Z") if c not in header.columns]
@@ -181,25 +176,15 @@ def read_workbook(source):
             raise ValueError("Survey is missing column(s): " + ", ".join(missing))
         survey = survey.dropna(subset=["Well"]).copy()
         survey["Well"] = survey["Well"].astype(str).str.strip()
-    if design is not None:
-        design = _alias_columns(design)
-        if "well" not in design.columns:
-            raise ValueError("Design sheet is missing the Well column.")
-        design = design.dropna(subset=["well"]).copy()
-        design["well"] = design["well"].astype(str).str.strip()
-        design = design[design["well"] != ""]
-        if design.empty:
-            design = None
-    return header, survey, design
+    return header, survey, None
 
 
 def template_bytes():
-    """Blank workbook with the header, survey, and design sheets."""
+    """Blank workbook with the header and survey sheets."""
     bio = io.BytesIO()
     with pd.ExcelWriter(bio, engine="openpyxl") as writer:
         pd.DataFrame(columns=["Well", "X", "Y", "Z"]).to_excel(writer, sheet_name="Well_Header", index=False)
         pd.DataFrame(columns=["Well", "MD", "Inclination", "Azimuth"]).to_excel(writer, sheet_name="Survey", index=False)
-        pd.DataFrame(columns=DESIGN_COLUMNS).to_excel(writer, sheet_name="Design", index=False)
         from openpyxl.styles import Font
         for ws in writer.book.worksheets:
             ws.freeze_panes = "A2"
@@ -597,37 +582,70 @@ def restore_original(record):
     raise ValueError(f"{record['name']} has no uploaded survey or design to restore.")
 
 
+def trajectory_well_summary(record):
+    """TD and maximum inclination from the well's current calculated trajectory."""
+    traj = None if record is None else record.get("trajectory")
+    if traj is None or traj.empty or "MD" not in traj.columns:
+        return None
+    md = pd.to_numeric(traj["MD"], errors="coerce")
+    if not md.notna().any():
+        return None
+    summary = {
+        "td_md": float(md.max()),
+        "td_tvd": None,
+        "max_inclination": None,
+        "max_inclination_md": None,
+    }
+    if "TVD" in traj.columns:
+        tvd = pd.to_numeric(traj["TVD"], errors="coerce")
+        if tvd.notna().any():
+            summary["td_tvd"] = float(tvd.max())
+    if "Inclination" in traj.columns:
+        inc = pd.to_numeric(traj["Inclination"], errors="coerce")
+        if inc.notna().any():
+            idx = inc.idxmax()
+            summary["max_inclination"] = float(inc.loc[idx])
+            summary["max_inclination_md"] = float(md.loc[idx])
+    return summary
+
+
+def reconcile_offset_selection(stored, previous_options, visible_selected, candidates):
+    """Fold a filtered multiselect back into the full offset selection.
+
+    Wells that were not on screen stay selected. The subject well is never a
+    candidate, so it cannot be reintroduced here.
+    """
+    allowed = list(candidates)
+    allowed_set = set(allowed)
+    if previous_options is None:
+        return [name for name in stored if name in allowed_set]
+    previous = set(previous_options)
+    hidden = [name for name in stored if name in allowed_set and name not in previous]
+    visible = [name for name in visible_selected if name in previous and name in allowed_set]
+    chosen = set(hidden) | set(visible)
+    return [name for name in allowed if name in chosen]
+
+
+def modify_filtered_selection(stored, filtered, candidates, action):
+    """Select or deselect only the wells that match the current search."""
+    allowed = list(candidates)
+    allowed_set = set(allowed)
+    chosen = {name for name in stored if name in allowed_set}
+    visible = [name for name in filtered if name in allowed_set]
+    if action == "select":
+        chosen.update(visible)
+    elif action == "deselect":
+        chosen.difference_update(visible)
+    else:
+        raise ValueError(f"Unknown offset selection action: {action}")
+    return [name for name in allowed if name in chosen]
+
+
 def concat_trajectories(wells, names):
     frames = [wells[name]["trajectory"] for name in names if name in wells]
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True)
-
-
-def _design_row(record):
-    spec = record.get("design") or {}
-    return {
-        "Well": record["name"],
-        "Profile": spec.get("profile", ""),
-        "Ground": spec.get("ground", ""),
-        "Rig": spec.get("rig", ""),
-        "Target_N": spec.get("target_n", ""),
-        "Target_E": spec.get("target_e", ""),
-        "Target_Z": spec.get("target_z", ""),
-        "Method": spec.get("method", ""),
-        "KOP": spec.get("kop", ""),
-        "Inclination": spec.get("inc", ""),
-        "BUR": spec.get("bur", ""),
-        "DOR": spec.get("dor", ""),
-        "Final_Inc": spec.get("final_inc", ""),
-        "Nudge": "Yes" if spec.get("nudge") else "No",
-        "Nudge_MD": spec.get("nudge_start", ""),
-        "Nudge_Azi": spec.get("nudge_azi", ""),
-        "Nudge_Inc": spec.get("nudge_inc", ""),
-        "Nudge_BUR": spec.get("nudge_bur", ""),
-        "TD_Mode": spec.get("td_mode", ""),
-        "Custom_TD": spec.get("custom_td", ""),
-    }
 
 
 def _summary_row(record):
@@ -653,22 +671,19 @@ def _summary_row(record):
 
 
 def export_workbook(wells):
-    """All current surveys, one sheet per the upload contract, plus summary.
+    """All current surveys in the upload format, plus a review summary.
 
-    Designed wells are written both as survey stations (so the file calculates
-    by minimum curvature) and on the Design sheet (so the planner is used).
+    Edited wells are written from their updated survey stations, so the file
+    calculates again by minimum curvature. A Design sheet is not written.
     """
     header_rows = []
     survey_frames = []
-    design_rows = []
     summary_rows = []
     for name, record in wells.items():
         header_rows.append(record["header"])
         survey = record["survey"][["MD", "Inclination", "Azimuth"]].copy()
         survey.insert(0, "Well", name)
         survey_frames.append(survey)
-        if record.get("design"):
-            design_rows.append(_design_row(record))
         summary_rows.append(_summary_row(record))
     bio = io.BytesIO()
     with pd.ExcelWriter(bio, engine="openpyxl") as writer:
@@ -676,7 +691,6 @@ def export_workbook(wells):
             writer, sheet_name="Well_Header", index=False
         )
         pd.concat(survey_frames, ignore_index=True).to_excel(writer, sheet_name="Survey", index=False)
-        pd.DataFrame(design_rows, columns=DESIGN_COLUMNS).to_excel(writer, sheet_name="Design", index=False)
         pd.DataFrame(summary_rows).to_excel(writer, sheet_name="Summary", index=False)
     bio.seek(0)
     return bio.getvalue()

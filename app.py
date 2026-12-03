@@ -988,6 +988,9 @@ def clear_analysis_state():
         "analysis_subject",
         "analysis_offsets",
         "offset_default_for",
+        "offset_visible_selection",
+        "offset_options_rendered",
+        "offset_search",
         "analysis_signature",
         "_edit_bound",
         "staged_header",
@@ -1167,6 +1170,9 @@ def apply_saved_work(document):
     st.session_state["analysis_subject"] = subject
     st.session_state["analysis_offsets"] = list(offsets)
     st.session_state["offset_default_for"] = subject
+    st.session_state.pop("offset_visible_selection", None)
+    st.session_state.pop("offset_options_rendered", None)
+    st.session_state.pop("offset_search", None)
     st.session_state["saved_phase3"] = bool(phase3)
     st.session_state["restore_warning"] = warning
     st.session_state["work_restored"] = True
@@ -1306,9 +1312,30 @@ def render_all_wells_overview(wells):
         file_name="all_wells_surveys.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         key="download_all_surveys",
-        help="Well_Header, Survey, Design and Summary. Edited wells use their updated trajectory. "
+        help="Well_Header and Survey, plus a Summary sheet for review. "
+             "Edited wells use their updated trajectory. "
              "The file can be uploaded again in step 1.",
     )
+
+
+def render_subject_well_summary(record):
+    """TD and maximum inclination for the selected subject well."""
+    st.markdown("**Well Summary**")
+    summary = multiwell.trajectory_well_summary(record)
+    if summary is None:
+        st.caption("No calculated trajectory is available for this well.")
+        return
+    td = f"{summary['td_md']:,.2f} m MD"
+    if summary["td_tvd"] is not None:
+        td += f", {summary['td_tvd']:,.2f} m TVD"
+    st.write(f"TD: {td}")
+    if summary["max_inclination"] is None:
+        st.write("Maximum inclination: not available")
+    else:
+        st.write(
+            f"Maximum inclination: {summary['max_inclination']:,.2f}° "
+            f"at {summary['max_inclination_md']:,.2f} m MD"
+        )
 
 
 def render_well_editor(wells):
@@ -1553,7 +1580,7 @@ st.write(
     "Upload every well in one workbook, using the same sheets as the offset-well template. "
     "Well_Header X is Easting, Y is Northing and Z is surface elevation. "
     "Survey rows are calculated with the minimum-curvature method. "
-    "A Design row plans that well as a J-type or S-type, with an optional nudge, instead of using its survey."
+    "The template has Well_Header and Survey only. A Design sheet in an older file is ignored."
 )
 template_data = multiwell.template_bytes()
 col_upload, col_template = st.columns([3, 1])
@@ -1590,7 +1617,7 @@ if uploaded is not None:
 
 if st.session_state.get("staged_header") is not None:
     st.subheader("Uploaded data")
-    preview_cols = st.columns(3 if st.session_state.get("staged_design") is not None else 2)
+    preview_cols = st.columns(2)
     with preview_cols[0]:
         st.write("Well Header")
         st.dataframe(st.session_state["staged_header"], width="stretch")
@@ -1598,19 +1625,16 @@ if st.session_state.get("staged_header") is not None:
         st.write("Survey")
         staged_survey = st.session_state.get("staged_survey")
         st.dataframe(staged_survey if staged_survey is not None else pd.DataFrame(), width="stretch")
-    if st.session_state.get("staged_design") is not None:
-        with preview_cols[2]:
-            st.write("Design")
-            st.dataframe(st.session_state["staged_design"], width="stretch")
     if st.button("Calculate all well trajectories", type="primary", key="calculate_all_wells"):
         try:
             st.session_state["wells"] = multiwell.build_wells(
                 st.session_state["staged_header"],
                 st.session_state.get("staged_survey"),
-                st.session_state.get("staged_design"),
+                None,
             )
             for key in (
                 "analysis_subject", "analysis_offsets", "offset_default_for",
+                "offset_visible_selection", "offset_options_rendered", "offset_search",
                 "analysis_signature", "_edit_bound", "result",
                 "p3_summary", "p3_detailed", "p3_info", "p3_inputs", "p3_geom",
             ):
@@ -1633,21 +1657,78 @@ if wells:
     if st.session_state.get("analysis_subject") not in names:
         st.session_state["analysis_subject"] = names[0]
         st.session_state.pop("offset_default_for", None)
-    subject = st.selectbox("Subject well", names, key="analysis_subject")
+    subject_col, offset_col = st.columns(2)
+    with subject_col:
+        subject = st.selectbox("Subject well", names, key="analysis_subject")
     others = [name for name in names if name != subject]
     if st.session_state.get("offset_default_for") != subject:
-        st.session_state["analysis_offsets"] = others
+        stored_offsets = list(others)
         st.session_state["offset_default_for"] = subject
     else:
-        st.session_state["analysis_offsets"] = [
-            name for name in st.session_state.get("analysis_offsets", others) if name in others
+        stored_offsets = multiwell.reconcile_offset_selection(
+            st.session_state.get("analysis_offsets") or [],
+            st.session_state.get("offset_options_rendered"),
+            st.session_state.get("offset_visible_selection") or [],
+            others,
+        )
+    st.session_state["analysis_offsets"] = stored_offsets
+    with offset_col:
+        st.text_input(
+            "Search offset wells",
+            key="offset_search",
+            placeholder="Filter by well name",
+        )
+        query = str(st.session_state.get("offset_search") or "").strip().lower()
+        filtered = [name for name in others if query in name.lower()]
+        select_col, deselect_col = st.columns(2)
+        with select_col:
+            select_filtered = st.button("Select All", key="offset_select_all", width="stretch")
+        with deselect_col:
+            deselect_filtered = st.button("Deselect All", key="offset_deselect_all", width="stretch")
+        if select_filtered:
+            st.session_state["analysis_offsets"] = multiwell.modify_filtered_selection(
+                st.session_state["analysis_offsets"], filtered, others, "select",
+            )
+        elif deselect_filtered:
+            st.session_state["analysis_offsets"] = multiwell.modify_filtered_selection(
+                st.session_state["analysis_offsets"], filtered, others, "deselect",
+            )
+        # Set the widget value before it is created. The value is only the
+        # wells on screen, so a search cannot drop selections it is hiding.
+        st.session_state["offset_visible_selection"] = [
+            name for name in st.session_state["analysis_offsets"] if name in filtered
         ]
-    offsets = st.multiselect(
-        "Offset wells",
-        others,
-        key="analysis_offsets",
-        help="Defaults to every well except the subject.",
-    )
+        st.session_state["offset_options_rendered"] = list(filtered)
+        st.multiselect(
+            "Offset wells",
+            filtered,
+            key="offset_visible_selection",
+            help="Defaults to every well except the subject. "
+                 "Select All and Deselect All apply to the names that match the search.",
+            placeholder="No matching offset wells" if not filtered else "Choose offset wells",
+        )
+        hidden_selected = [
+            name for name in st.session_state["analysis_offsets"] if name not in filtered
+        ]
+        visible_selected = [
+            name for name in st.session_state["offset_visible_selection"] if name in filtered
+        ]
+        offsets = [name for name in others if name in set(hidden_selected) or name in visible_selected]
+        st.session_state["analysis_offsets"] = offsets
+        if query and hidden_selected:
+            st.caption(
+                f"{len(offsets)} offset well(s) selected. "
+                f"{len(hidden_selected)} selected well(s) are hidden by the search."
+            )
+        elif not filtered:
+            st.caption("No offset wells match the search. Hidden selections are unchanged.")
+        else:
+            st.caption(f"{len(offsets)} offset well(s) selected.")
+    with subject_col:
+        render_subject_well_summary(wells[subject])
+    if subject in offsets:
+        offsets = [name for name in offsets if name != subject]
+        st.session_state["analysis_offsets"] = offsets
     if not offsets:
         st.warning("Select at least one offset well to run anti-collision.")
 
