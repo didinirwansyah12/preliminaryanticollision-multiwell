@@ -1591,3 +1591,837 @@ def plan_nudged_design(
         "solved": solved,
         "surface": (float(surface_e), float(surface_n), float(rkb)),
     }
+
+
+# ----------------------------------------------------------------------
+# J-type and S-type planners used for designed wells
+# ----------------------------------------------------------------------
+
+def trajectory_geometry(surface_n, surface_e, surface_z, target_n, target_e, target_z):
+    """Surface and target coordinates shared by the trajectory plots."""
+    delta_n = float(target_n) - float(surface_n)
+    delta_e = float(target_e) - float(surface_e)
+    return {
+        "surface_n": float(surface_n),
+        "surface_e": float(surface_e),
+        "surface_z": float(surface_z),
+        "target_n": float(target_n),
+        "target_e": float(target_e),
+        "target_z": float(target_z),
+        "delta_n": delta_n,
+        "delta_e": delta_e,
+        "hd": float(math.hypot(delta_n, delta_e)),
+        "target_tvd": float(surface_z) - float(target_z),
+    }
+
+
+def trajectory_frame_from_detailed(detailed, well_name):
+    """Minimum-curvature style frame (X east, Y north, Z TVDSS) for one well."""
+    return pd.DataFrame({
+        "Well": str(well_name),
+        "MD": detailed["MD"].astype(float),
+        "Inclination": detailed["Inclination"].astype(float),
+        "Azimuth": detailed["Azimuth"].astype(float),
+        "TVD": detailed["TVD"].astype(float),
+        "X": detailed["Easting"].astype(float),
+        "Y": detailed["Northing"].astype(float),
+        "Z": detailed["TVDSS"].astype(float),
+        "DLS": detailed["BUR"].astype(float),
+    })
+
+
+def _bur_from_kop_inc(target_tvd, hd_target, kop, target_inc):
+    """J-type BUR that lands a build-and-hold on the target."""
+    inclination = math.radians(float(target_inc))
+    den = (1 - math.cos(inclination)) - math.sin(inclination) * math.tan(inclination)
+    num = float(hd_target) - (float(target_tvd) - float(kop)) * math.tan(inclination)
+    if abs(den) < 1e-12:
+        raise ValueError("Geometri tidak stabil untuk inclination tersebut.")
+    radius = num / den
+    if radius <= 0:
+        raise ValueError(
+            "Kombinasi KOP, target dan inclination tidak menghasilkan BUR positif."
+        )
+    return math.degrees(1 / radius) * 30
+
+
+def _inc_from_kop_bur(target_tvd, hd_target, kop, bur):
+    """J-type hold inclination that lands a build-and-hold on the target."""
+    radius = 30 / math.radians(float(bur))
+
+    def residual(inclination):
+        return (
+            radius * (1 - math.cos(inclination))
+            + (float(target_tvd) - float(kop) - radius * math.sin(inclination)) * math.tan(inclination)
+            - float(hd_target)
+        )
+
+    grid = np.linspace(math.radians(0.1), math.radians(89.0), 1000)
+    vals = [residual(x) for x in grid]
+    for a, b, fa, fb in zip(grid[:-1], grid[1:], vals[:-1], vals[1:]):
+        if fa == 0:
+            return math.degrees(a)
+        if fa * fb < 0:
+            for _ in range(100):
+                mid = (a + b) / 2
+                fm = residual(mid)
+                if abs(fm) < 1e-10:
+                    break
+                if fa * fm <= 0:
+                    b = mid
+                    fb = fm
+                else:
+                    a = mid
+                    fa = fm
+            return math.degrees((a + b) / 2)
+    raise ValueError(
+        "Tidak ditemukan target inclination yang memenuhi kombinasi KOP + BUR."
+    )
+
+
+def _kop_from_inc_bur(target_tvd, target_inc, bur):
+    """J-type KOP that lands a build-and-hold on the target."""
+    radius = 30 / math.radians(float(bur))
+    kop = float(target_tvd) - radius * math.sin(math.radians(float(target_inc)))
+    if kop < 0:
+        raise ValueError(
+            "KOP hasil perhitungan negatif. Kombinasi target, inclination dan BUR tidak valid."
+        )
+    return kop
+
+
+def _resolve_td(target_md, td_mode, custom_td, station_interval):
+    mode = str(td_mode or "Automatic")
+    if mode.lower().startswith("automatic"):
+        return math.ceil(float(target_md) / station_interval - 1e-12) * station_interval
+    if custom_td is None or (isinstance(custom_td, float) and math.isnan(custom_td)):
+        raise ValueError("Custom TD is required.")
+    td = float(custom_td)
+    if td < float(target_md) - 1e-8:
+        raise ValueError(f"Custom TD harus >= Target MD ({float(target_md):.2f} m).")
+    return td
+
+
+def _station_mds(td, key_points, station_interval):
+    regular = list(np.arange(0.0, float(td) + station_interval * 0.01, station_interval))
+    return sorted({
+        round(float(md), 6)
+        for md in list(regular) + list(key_points)
+        if -1e-9 <= float(md) <= float(td) + 1e-8
+    })
+
+
+def plan_j_type_design(
+    surface_n, surface_e, rkb_elev,
+    target_n, target_e, target_depth_masl,
+    kop, bur, target_inc,
+    td_mode="Automatic",
+    custom_td=None,
+    station_interval=30.0,
+):
+    """Build-and-hold J-type trajectory. Same geometry as the original designer.
+
+    The well is vertical to KOP, builds at ``bur`` to ``target_inc``, then holds
+    that attitude to the target. Returns the same bundle as ``plan_nudged_design``.
+    """
+    surface_n = float(surface_n)
+    surface_e = float(surface_e)
+    rkb_elev = float(rkb_elev)
+    target_n = float(target_n)
+    target_e = float(target_e)
+    target_depth_masl = float(target_depth_masl)
+    kop = float(kop)
+    bur = float(bur)
+    target_inc = float(target_inc)
+
+    delta_n = target_n - surface_n
+    delta_e = target_e - surface_e
+    hd_target = math.hypot(delta_n, delta_e)
+    target_tvd = rkb_elev - target_depth_masl
+    azimuth = math.degrees(math.atan2(delta_e, delta_n)) % 360.0
+    radius = 30.0 / math.radians(bur)
+    inclination = math.radians(target_inc)
+    build_md = radius * inclination
+    eob = kop + build_md
+    build_tvd = radius * math.sin(inclination)
+    build_hd = radius * (1 - math.cos(inclination))
+    tangent_tvd = target_tvd - (kop + build_tvd)
+    tangent_length = tangent_tvd / math.cos(inclination)
+    if tangent_length < -1e-8:
+        raise ValueError("Target terlalu dangkal untuk kombinasi KOP/BUR/inclination.")
+    calculated_hd = build_hd + max(0.0, tangent_length) * math.sin(inclination)
+    if abs(calculated_hd - hd_target) > max(0.5, hd_target * 0.005):
+        raise ValueError(
+            f"Trajectory geometry tidak menutup ke target. "
+            f"Calculated HD={calculated_hd:.2f} m, target HD={hd_target:.2f} m."
+        )
+    target_md = eob + max(0.0, tangent_length)
+    td = _resolve_td(target_md, td_mode, custom_td, station_interval)
+    mds = _station_mds(td, [0.0, kop, eob, target_md, td], station_interval)
+
+    rows = []
+    for md in mds:
+        if md <= kop + 1e-9:
+            tvd = md
+            inc = 0.0
+            n_plus = 0.0
+            e_plus = 0.0
+            parameter = "Vertical"
+            azi = 0.0
+        elif md <= eob + 1e-9:
+            theta = (md - kop) / radius
+            inc = math.degrees(theta)
+            tvd = kop + radius * math.sin(theta)
+            hd_local = radius * (1 - math.cos(theta))
+            n_plus = hd_local * math.cos(math.radians(azimuth))
+            e_plus = hd_local * math.sin(math.radians(azimuth))
+            parameter = "Build"
+            azi = azimuth
+        else:
+            inc = target_inc
+            tangent_md_local = md - eob
+            tvd = kop + build_tvd + tangent_md_local * math.cos(inclination)
+            hd_local = build_hd + tangent_md_local * math.sin(inclination)
+            n_plus = hd_local * math.cos(math.radians(azimuth))
+            e_plus = hd_local * math.sin(math.radians(azimuth))
+            parameter = "Tangent"
+            azi = azimuth
+        if rows:
+            prev = rows[-1]
+            delta_md = md - prev["MD"]
+            dls = (
+                _dogleg_deg(prev["Inclination"], prev["Azimuth"], inc, azi) / delta_md * 30
+                if delta_md > 0 else 0.0
+            )
+        else:
+            dls = 0.0
+        rows.append({
+            "MD": md,
+            "TVD": tvd,
+            "Inclination": inc,
+            "Azimuth": azi,
+            "N+": n_plus,
+            "E+": e_plus,
+            "Northing": surface_n + n_plus,
+            "Easting": surface_e + e_plus,
+            "Displacement": math.hypot(n_plus, e_plus),
+            "TVDSS": rkb_elev - tvd,
+            "BUR": dls,
+            "Parameter": parameter,
+        })
+
+    detailed = pd.DataFrame(rows)
+    target_idx = (detailed["MD"] - target_md).abs().idxmin()
+    detailed.loc[target_idx, "Northing"] = target_n
+    detailed.loc[target_idx, "Easting"] = target_e
+    detailed.loc[target_idx, "N+"] = delta_n
+    detailed.loc[target_idx, "E+"] = delta_e
+    detailed.loc[target_idx, "Displacement"] = hd_target
+    detailed.loc[target_idx, "TVDSS"] = target_depth_masl
+    detailed.loc[target_idx, "TVD"] = target_tvd
+    detailed.loc[target_idx, "Inclination"] = target_inc
+    detailed.loc[target_idx, "Azimuth"] = azimuth
+    detailed.loc[target_idx, "Parameter"] = "Target"
+    detailed.loc[detailed.index[-1], "Parameter"] = "TD"
+
+    summary = phase2_summary_from_frame(detailed, [
+        ("RKB", 0.0),
+        ("KOP", kop),
+        ("EOB", eob),
+        ("Target", target_md),
+        ("TD", td),
+    ])
+    info = {
+        "source": "J-Type design",
+        "profile": "J-Type",
+        "hd_target": hd_target,
+        "target_tvd": target_tvd,
+        "target_azimuth": azimuth,
+        "kop": kop,
+        "eob": eob,
+        "target_md": target_md,
+        "td": td,
+        "target_inc": target_inc,
+        "bur": bur,
+        "rkb_elevation": rkb_elev,
+        "target_depth_masl": target_depth_masl,
+        "closure_m": 0.0,
+    }
+    return {
+        "survey": detailed[["MD", "Inclination", "Azimuth"]].copy(),
+        "detailed": detailed,
+        "summary": summary,
+        "info": info,
+        "surface": (surface_e, surface_n, rkb_elev),
+    }
+
+
+def _s_section_lengths(inc0_deg, hold_deg, final_deg, bur, dor, horizontal):
+    """Measured lengths of an S-type build, hold and drop in a vertical plane."""
+    inc0 = math.radians(float(inc0_deg))
+    hold = math.radians(float(hold_deg))
+    final = math.radians(float(final_deg))
+    if float(hold_deg) <= float(inc0_deg) + 0.05:
+        raise ValueError(
+            "S-type hold inclination must be greater than the inclination at KOP."
+        )
+    if float(hold_deg) <= float(final_deg) + 0.05:
+        raise ValueError(
+            "S-type hold inclination must be greater than the final inclination."
+        )
+    if float(bur) <= 0 or float(dor) <= 0:
+        raise ValueError("S-type BUR and DOR must be greater than 0 deg/30 m.")
+    build_radius = 30.0 / math.radians(float(bur))
+    drop_radius = 30.0 / math.radians(float(dor))
+    build_md = build_radius * (hold - inc0)
+    drop_md = drop_radius * (hold - final)
+    build_hd = build_radius * (math.cos(inc0) - math.cos(hold))
+    drop_hd = drop_radius * (math.cos(final) - math.cos(hold))
+    build_tvd = build_radius * (math.sin(hold) - math.sin(inc0))
+    drop_tvd = drop_radius * (math.sin(hold) - math.sin(final))
+    if math.sin(hold) < 1e-4:
+        raise ValueError("S-type hold inclination is too small to hold a tangent.")
+    hold_md = (float(horizontal) - build_hd - drop_hd) / math.sin(hold)
+    if hold_md < -1e-4:
+        raise ValueError(
+            "The build and drop already pass the target horizontally. "
+            "Lower the hold inclination or the build and drop rates."
+        )
+    hold_md = max(0.0, hold_md)
+    return {
+        "build_md": build_md,
+        "hold_md": hold_md,
+        "drop_md": drop_md,
+        "tvd_curve": build_tvd + hold_md * math.cos(hold) + drop_tvd,
+        "build_hd": build_hd,
+        "drop_hd": drop_hd,
+    }
+
+
+def _s_survey_rows(
+    kop, inc0, azi0, hold_inc, hold_azi, final_inc, bur, dor, hold_md, td,
+    nudge_section, station_interval, turn_md=0.0,
+):
+    """MD / inclination / azimuth stations for one S-type well, including an optional nudge.
+
+    Build, turn and drop are constant-curvature arcs, so intermediate stations
+    stay on the same minimum-curvature path as the section end points.
+    """
+    build_radius = 30.0 / math.radians(float(bur))
+    drop_radius = 30.0 / math.radians(float(dor))
+    build_md = build_radius * math.radians(float(hold_inc) - float(inc0))
+    drop_md = drop_radius * math.radians(float(hold_inc) - float(final_inc))
+    turn_md = max(0.0, float(turn_md))
+    turn_end = float(kop) + turn_md
+    eob = turn_end + build_md
+    eoh = eob + float(hold_md)
+    target_md = eoh + drop_md
+    keys = [0.0, float(kop), turn_end, eob, eoh, target_md, float(td)]
+    if nudge_section is not None:
+        keys.extend([nudge_section["start_md"], nudge_section["end_md"]])
+
+    def _on_arc(md, md0, md1, inc_a, azi_a, inc_b, azi_b):
+        span = float(md1) - float(md0)
+        frac = 0.0 if span <= 1e-8 else (float(md) - float(md0)) / span
+        frac = min(1.0, max(0.0, frac))
+        if frac <= 0.0:
+            return float(inc_a), float(azi_a) % 360.0
+        if frac >= 1.0:
+            return float(inc_b), float(azi_b) % 360.0
+        inc, azi = _attitude_along_arc(inc_a, azi_a, inc_b, azi_b, frac)
+        return float(inc), float(azi) % 360.0
+
+    rows = []
+    for md in _station_mds(td, keys, station_interval):
+        if nudge_section is not None and md <= nudge_section["start_md"] + 1e-8:
+            inc, azi, section = 0.0, 0.0, "Vertical"
+        elif nudge_section is not None and md <= nudge_section["end_md"] + 1e-8:
+            inc, azi = _on_arc(
+                md, nudge_section["start_md"], nudge_section["end_md"],
+                0.0, nudge_section["azi_deg"], nudge_section["inc_deg"], nudge_section["azi_deg"],
+            )
+            section = "Nudge"
+        elif md <= float(kop) + 1e-8:
+            if nudge_section is None:
+                inc, azi, section = 0.0, 0.0, "Vertical"
+            else:
+                inc, azi, section = float(inc0), float(azi0) % 360.0, "Hold"
+        elif turn_md > 1e-6 and md <= turn_end + 1e-8:
+            inc, azi = _on_arc(md, kop, turn_end, inc0, azi0, inc0, hold_azi)
+            section = "Turn"
+        elif md <= eob + 1e-8 and build_md > 1e-8:
+            inc, azi = _on_arc(md, turn_end, eob, inc0, hold_azi, hold_inc, hold_azi)
+            section = "Build"
+        elif md <= eoh + 1e-8:
+            inc, azi, section = float(hold_inc), float(hold_azi) % 360.0, "Tangent"
+        elif md <= target_md + 1e-8 and drop_md > 1e-8:
+            inc, azi = _on_arc(md, eoh, target_md, hold_inc, hold_azi, final_inc, hold_azi)
+            section = "Drop"
+        else:
+            inc, azi, section = float(final_inc), float(hold_azi) % 360.0, "Tangent"
+        rows.append({"MD": md, "Inclination": inc, "Azimuth": float(azi) % 360.0, "Section": section})
+    return pd.DataFrame(rows), float(target_md)
+
+
+def _landing_miss(calc, target_md, target_n, target_e, target_tvd):
+    idx = (calc["MD"] - float(target_md)).abs().idxmin()
+    row = calc.loc[idx]
+    return math.hypot(
+        float(row["Y"]) - float(target_n),
+        float(row["X"]) - float(target_e),
+        float(row["TVD"]) - float(target_tvd),
+    ), idx
+
+
+def _s_package(surface_n, surface_e, rkb, target_n, target_e, target_z, survey, target_md, info, nudge_section):
+    calc = minimum_curvature(survey[["MD", "Inclination", "Azimuth"]], surface_e, surface_n, rkb)
+    detailed = phase2_frame_from_calculated(calc, surface_e, surface_n)
+    detailed["Parameter"] = survey["Section"].to_numpy()
+    miss, target_idx = _landing_miss(calc, target_md, target_n, target_e, info["target_tvd"])
+    info["closure_m"] = float(miss)
+    allowance = max(2.0, 0.02 * max(info["hd_target"], 1.0))
+    if miss > allowance:
+        raise ValueError(
+            "S-type trajectory does not reach the target. "
+            f"The closest approach is {miss:.2f} m. "
+            "Adjust KOP, hold inclination, BUR or DOR."
+        )
+    rel_n = float(target_n) - float(surface_n)
+    rel_e = float(target_e) - float(surface_e)
+    detailed.loc[target_idx, "Parameter"] = "Target"
+    detailed.loc[target_idx, "Northing"] = float(target_n)
+    detailed.loc[target_idx, "Easting"] = float(target_e)
+    detailed.loc[target_idx, "TVDSS"] = float(target_z)
+    detailed.loc[target_idx, "TVD"] = float(info["target_tvd"])
+    detailed.loc[target_idx, "N+"] = rel_n
+    detailed.loc[target_idx, "E+"] = rel_e
+    detailed.loc[target_idx, "Displacement"] = math.hypot(rel_n, rel_e)
+    detailed.loc[detailed.index[0], "Parameter"] = "RKB"
+    detailed.loc[detailed.index[-1], "Parameter"] = "TD"
+    markers = [("RKB", 0.0)]
+    if nudge_section is not None:
+        markers.extend([
+            ("Nudge start", nudge_section["start_md"]),
+            ("Nudge end", nudge_section["end_md"]),
+        ])
+    markers.extend([
+        ("KOP", info["kop"]),
+        ("EOB", info["eob"]),
+        ("End hold", info["end_hold"]),
+        ("Target", target_md),
+        ("TD", info["td"]),
+    ])
+    return {
+        "survey": survey[["MD", "Inclination", "Azimuth"]].copy(),
+        "detailed": detailed,
+        "summary": phase2_summary_from_frame(detailed, markers),
+        "info": info,
+        "surface": (float(surface_e), float(surface_n), float(rkb)),
+    }
+
+
+def plan_s_type_design(
+    surface_n, surface_e, rkb,
+    target_n, target_e, target_tvdss,
+    method,
+    kop=None, hold_inc=None, bur=None, dor=None, final_inc=0.0,
+    nudge=None,
+    td_mode="Automatic", custom_td=None, station_interval=30.0,
+):
+    """S-type well: vertical (optional nudge), build, hold, drop onto the target.
+
+    ``method`` matches the J-type designer: ``KOP + Inclination``, ``KOP + BUR``
+    or ``Inclination + BUR``. Drop rate and the inclination after the drop are
+    always supplied. A nudge, when given, is drilled before KOP.
+    """
+    surface_n = float(surface_n)
+    surface_e = float(surface_e)
+    rkb = float(rkb)
+    target_n = float(target_n)
+    target_e = float(target_e)
+    target_tvdss = float(target_tvdss)
+    target_tvd = rkb - target_tvdss
+    if target_tvd <= 0:
+        raise ValueError("Target TVD must be below the RKB.")
+    if dor is None or float(dor) <= 0:
+        raise ValueError("S-type drop rate (DOR) must be greater than 0 deg/30 m.")
+    dor = float(dor)
+    final_inc = 0.0 if final_inc is None else float(final_inc)
+    if not 0.0 <= final_inc < 89.0:
+        raise ValueError("S-type final inclination must be between 0 and 89 degrees.")
+    hd_target = math.hypot(target_n - surface_n, target_e - surface_e)
+    nudge_section = None
+    if nudge:
+        nudge_section = _nudge_section(nudge["start_md"], nudge["inc"], nudge["azimuth"], nudge["bur"])
+        if nudge_section["tvd_end"] > target_tvd + 0.5:
+            raise ValueError(
+                f"The nudge reaches TVD {nudge_section['tvd_end']:.2f} m before the target TVD "
+                f"{target_tvd:.2f} m. Reduce the nudge start depth, inclination or BUR."
+            )
+
+    def require(value, label):
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            raise ValueError(f"{label} is required for this S-type method.")
+        return float(value)
+
+    if nudge_section is None:
+        if method == "Inclination + BUR":
+            hold_inc = require(hold_inc, "Hold inclination")
+            bur = require(bur, "BUR")
+            lengths = _s_section_lengths(0.0, hold_inc, final_inc, bur, dor, hd_target)
+            kop = target_tvd - lengths["tvd_curve"]
+            if kop < -1e-6:
+                raise ValueError(
+                    "Calculated KOP is above surface. Lower the hold inclination or the build and drop rates."
+                )
+            kop = max(0.0, kop)
+        elif method == "KOP + Inclination":
+            kop = require(kop, "KOP")
+            hold_inc = require(hold_inc, "Hold inclination")
+            best = None
+            samples = np.linspace(0.15, 12.0, 160)
+            errors = []
+            for bur_try in samples:
+                try:
+                    lengths = _s_section_lengths(0.0, hold_inc, final_inc, float(bur_try), dor, hd_target)
+                except ValueError:
+                    errors.append(None)
+                    continue
+                err = kop + lengths["tvd_curve"] - target_tvd
+                errors.append(err)
+                if best is None or abs(err) < abs(best[0]):
+                    best = (err, float(bur_try), lengths)
+            bracket = None
+            numeric = [(samples[i], errors[i]) for i in range(len(samples)) if errors[i] is not None]
+            for (b0, e0), (b1, e1) in zip(numeric, numeric[1:]):
+                if e0 == 0 or e0 * e1 < 0:
+                    bracket = (b0, b1, e0, e1)
+                    break
+            if bracket is not None:
+                b0, b1, e0, e1 = bracket
+                for _ in range(40):
+                    mid = 0.5 * (b0 + b1)
+                    lengths = _s_section_lengths(0.0, hold_inc, final_inc, mid, dor, hd_target)
+                    em = kop + lengths["tvd_curve"] - target_tvd
+                    if abs(em) < 1e-4:
+                        b0 = b1 = mid
+                        break
+                    if e0 * em <= 0:
+                        b1, e1 = mid, em
+                    else:
+                        b0, e0 = mid, em
+                bur = 0.5 * (b0 + b1)
+                lengths = _s_section_lengths(0.0, hold_inc, final_inc, bur, dor, hd_target)
+            elif best is not None and abs(best[0]) <= max(0.5, 0.002 * target_tvd):
+                bur, lengths = best[1], best[2]
+            else:
+                raise ValueError(
+                    "No S-type BUR closes this KOP and hold inclination on the target. "
+                    "Change KOP, hold inclination or DOR."
+                )
+        elif method == "KOP + BUR":
+            kop = require(kop, "KOP")
+            bur = require(bur, "BUR")
+            best = None
+            samples = np.linspace(max(1.0, final_inc + 1.0), 85.0, 200)
+            numeric = []
+            for inc_try in samples:
+                try:
+                    lengths = _s_section_lengths(0.0, float(inc_try), final_inc, bur, dor, hd_target)
+                except ValueError:
+                    continue
+                err = kop + lengths["tvd_curve"] - target_tvd
+                numeric.append((float(inc_try), err, lengths))
+                if best is None or abs(err) < abs(best[0]):
+                    best = (err, float(inc_try), lengths)
+            bracket = None
+            for (i0, e0, _), (i1, e1, _) in zip(numeric, numeric[1:]):
+                if e0 == 0 or e0 * e1 < 0:
+                    bracket = (i0, i1)
+                    break
+            if bracket is not None:
+                i0, i1 = bracket
+                for _ in range(40):
+                    mid = 0.5 * (i0 + i1)
+                    lengths = _s_section_lengths(0.0, mid, final_inc, bur, dor, hd_target)
+                    em = kop + lengths["tvd_curve"] - target_tvd
+                    e0 = _s_section_lengths(0.0, i0, final_inc, bur, dor, hd_target)
+                    e0 = kop + e0["tvd_curve"] - target_tvd
+                    if e0 * em <= 0:
+                        i1 = mid
+                    else:
+                        i0 = mid
+                hold_inc = 0.5 * (i0 + i1)
+                lengths = _s_section_lengths(0.0, hold_inc, final_inc, bur, dor, hd_target)
+            elif best is not None and abs(best[0]) <= max(0.5, 0.002 * target_tvd):
+                hold_inc, lengths = best[1], best[2]
+            else:
+                raise ValueError(
+                    "No S-type hold inclination closes this KOP and BUR on the target."
+                )
+        else:
+            raise ValueError(f"Unknown design method: {method}")
+        if float(kop) < -1e-6:
+            raise ValueError("KOP cannot be above surface.")
+        azimuth = math.degrees(math.atan2(target_e - surface_e, target_n - surface_n)) % 360.0
+        target_md = float(kop) + lengths["build_md"] + lengths["hold_md"] + lengths["drop_md"]
+        td = _resolve_td(target_md, td_mode, custom_td, station_interval)
+        survey, target_md = _s_survey_rows(
+            kop, 0.0, azimuth, hold_inc, azimuth, final_inc,
+            bur, dor, lengths["hold_md"], td, None, station_interval,
+        )
+        info = {
+            "source": "S-Type design",
+            "profile": "S-Type",
+            "hd_target": hd_target,
+            "target_tvd": target_tvd,
+            "target_azimuth": azimuth,
+            "kop": float(kop),
+            "eob": float(kop) + lengths["build_md"],
+            "end_hold": float(kop) + lengths["build_md"] + lengths["hold_md"],
+            "target_md": target_md,
+            "td": td,
+            "target_inc": float(hold_inc),
+            "final_inc": float(final_inc),
+            "bur": float(bur),
+            "dor": float(dor),
+            "rkb_elevation": rkb,
+            "target_depth_masl": target_tvdss,
+        }
+        return _s_package(
+            surface_n, surface_e, rkb, target_n, target_e, target_tvdss,
+            survey, target_md, info, None,
+        )
+
+    # Nudge, then turn onto the target bearing and finish with a planar S-type.
+    inc0 = float(nudge_section["inc_deg"])
+    azi0 = float(nudge_section["azi_deg"])
+
+    def candidate(trial_kop, trial_inc, trial_bur):
+        if trial_kop < nudge_section["end_md"] - 0.01:
+            return None
+        if trial_inc <= inc0 + 0.3 or trial_inc <= final_inc + 0.3:
+            return None
+        try:
+            held = _hold_to_kop(nudge_section, trial_kop)
+        except ValueError:
+            return None
+        rel_n = target_n - surface_n - held["north"]
+        rel_e = target_e - surface_e - held["east"]
+        if math.hypot(rel_n, rel_e) < 1.0:
+            return None
+        bearing = math.degrees(math.atan2(rel_e, rel_n)) % 360.0
+        phi = float(_dogleg_rad_arrays(
+            math.radians(inc0), math.radians(azi0),
+            math.radians(inc0), math.radians(bearing),
+        ))
+        turn_md = 0.0 if phi < 1e-8 else math.degrees(phi) / float(trial_bur) * 30.0
+        d_n, d_e, d_v = _arc_displacement(
+            math.radians(inc0), math.radians(azi0),
+            math.radians(inc0), math.radians(bearing),
+            turn_md,
+        )
+        pos_tvd = held["tvd"] + float(d_v)
+        pos_n = held["north"] + float(d_n)
+        pos_e = held["east"] + float(d_e)
+        remain_n = target_n - surface_n - pos_n
+        remain_e = target_e - surface_e - pos_e
+        along = (
+            remain_n * math.cos(math.radians(bearing))
+            + remain_e * math.sin(math.radians(bearing))
+        )
+        side = (
+            remain_e * math.cos(math.radians(bearing))
+            - remain_n * math.sin(math.radians(bearing))
+        )
+        remain_tvd = target_tvd - pos_tvd
+        if remain_tvd <= 1.0 or along <= 1.0:
+            return None
+        try:
+            lengths = _s_section_lengths(inc0, trial_inc, final_inc, trial_bur, dor, along)
+        except ValueError:
+            return None
+        tvd_err = lengths["tvd_curve"] - remain_tvd
+        return {
+            "tvd_err": tvd_err,
+            "side": side,
+            "miss_est": math.hypot(tvd_err, side),
+            "lengths": lengths,
+            "turn_md": turn_md,
+            "bearing": bearing,
+            "kop": float(trial_kop),
+            "hold_inc": float(trial_inc),
+            "bur": float(trial_bur),
+        }
+
+    def best_on_grid(samples, build):
+        best = None
+        numeric = []
+        for sample in samples:
+            item = build(float(sample))
+            if item is None:
+                continue
+            numeric.append(item)
+            if best is None or abs(item["tvd_err"]) < abs(best["tvd_err"]):
+                best = item
+        for left, right in zip(numeric, numeric[1:]):
+            if left["tvd_err"] == 0 or left["tvd_err"] * right["tvd_err"] < 0:
+                lo = left["sample"]
+                hi = right["sample"]
+                for _ in range(28):
+                    mid = 0.5 * (lo + hi)
+                    item = build(mid)
+                    if item is None:
+                        break
+                    if abs(item["tvd_err"]) < abs(best["tvd_err"]):
+                        best = item
+                    if left["tvd_err"] * item["tvd_err"] <= 0:
+                        hi = mid
+                        right = item
+                    else:
+                        lo = mid
+                        left = item
+                break
+        return best
+
+    if method == "KOP + Inclination":
+        kop = require(kop, "KOP")
+        hold_inc = require(hold_inc, "Hold inclination")
+        if kop < nudge_section["end_md"] - 0.01:
+            raise ValueError(
+                f"KOP ({kop:.2f} m) is above the end of the nudge "
+                f"({nudge_section['end_md']:.2f} m MD)."
+            )
+        samples = list(np.linspace(0.2, 12.0, 40))
+
+        def build(sample, kop=kop, hold_inc=hold_inc):
+            item = candidate(kop, hold_inc, sample)
+            if item is not None:
+                item["sample"] = sample
+            return item
+    elif method == "KOP + BUR":
+        kop = require(kop, "KOP")
+        bur = require(bur, "BUR")
+        if kop < nudge_section["end_md"] - 0.01:
+            raise ValueError(
+                f"KOP ({kop:.2f} m) is above the end of the nudge "
+                f"({nudge_section['end_md']:.2f} m MD)."
+            )
+        samples = list(np.linspace(max(inc0 + 1.0, final_inc + 1.0), 85.0, 40))
+
+        def build(sample, kop=kop, bur=bur):
+            item = candidate(kop, sample, bur)
+            if item is not None:
+                item["sample"] = sample
+            return item
+    elif method == "Inclination + BUR":
+        hold_inc = require(hold_inc, "Hold inclination")
+        bur = require(bur, "BUR")
+        samples = list(np.linspace(nudge_section["end_md"], max(nudge_section["end_md"] + 30.0, target_tvd * 0.95), 40))
+
+        def build(sample, hold_inc=hold_inc, bur=bur):
+            item = candidate(sample, hold_inc, bur)
+            if item is not None:
+                item["sample"] = sample
+            return item
+    else:
+        raise ValueError(f"Unknown design method: {method}")
+
+    solved = best_on_grid(samples, build)
+    if solved is None or abs(solved["tvd_err"]) > max(1.0, 0.005 * target_tvd):
+        closest = f"{solved['miss_est']:.2f} m" if solved is not None else "unavailable"
+        raise ValueError(
+            "The nudged S-type does not reach the target. "
+            f"The closest approach is {closest}. "
+            "Increase BUR or DOR, or move the nudge so the main design has room to build and drop."
+        )
+    kop = solved["kop"]
+    hold_inc = solved["hold_inc"]
+    bur = solved["bur"]
+    lengths = solved["lengths"]
+    target_md_est = kop + solved["turn_md"] + lengths["build_md"] + lengths["hold_md"] + lengths["drop_md"]
+    td = _resolve_td(target_md_est, td_mode, custom_td, station_interval)
+    survey, target_md = _s_survey_rows(
+        kop, inc0, azi0, hold_inc, solved["bearing"], final_inc,
+        bur, dor, lengths["hold_md"], td, nudge_section, station_interval,
+        turn_md=solved["turn_md"],
+    )
+    info = {
+        "source": "S-Type design",
+        "profile": "S-Type",
+        "hd_target": hd_target,
+        "target_tvd": target_tvd,
+        "target_azimuth": solved["bearing"],
+        "kop": float(kop),
+        "eob": float(kop) + solved["turn_md"] + lengths["build_md"],
+        "end_hold": float(kop) + solved["turn_md"] + lengths["build_md"] + lengths["hold_md"],
+        "target_md": float(target_md),
+        "td": float(td),
+        "target_inc": float(hold_inc),
+        "final_inc": float(final_inc),
+        "bur": float(bur),
+        "dor": float(dor),
+        "nudge_start_md": nudge_section["start_md"],
+        "nudge_end_md": nudge_section["end_md"],
+        "nudge_inc": nudge_section["inc_deg"],
+        "nudge_azimuth": nudge_section["azi_deg"],
+        "nudge_bur": nudge_section["bur"],
+        "rkb_elevation": rkb,
+        "target_depth_masl": target_tvdss,
+    }
+    return _s_package(
+        surface_n, surface_e, rkb, target_n, target_e, target_tvdss,
+        survey, target_md, info, nudge_section,
+    )
+
+
+
+def plan_well_design(
+    profile, method,
+    surface_n, surface_e, rkb,
+    target_n, target_e, target_z,
+    kop=None, target_inc=None, bur=None,
+    dor=None, final_inc=0.0, nudge=None,
+    td_mode="Automatic", custom_td=None,
+):
+    """Dispatch a well design to the J-type, nudged J-type, or S-type planner."""
+    profile_name = "S-Type" if str(profile).strip().lower().startswith("s") else "J-Type"
+    method = str(method).strip()
+    if profile_name == "S-Type":
+        return plan_s_type_design(
+            surface_n, surface_e, rkb, target_n, target_e, target_z,
+            method, kop=kop, hold_inc=target_inc, bur=bur, dor=dor, final_inc=final_inc,
+            nudge=nudge, td_mode=td_mode, custom_td=custom_td,
+        )
+    if nudge:
+        return plan_nudged_design(
+            surface_n, surface_e, rkb, target_n, target_e, target_z,
+            nudge["start_md"], nudge["azimuth"], nudge["inc"], nudge["bur"],
+            method, kop=kop, target_inc=target_inc, bur=bur,
+            td_mode="Automatic" if str(td_mode).lower().startswith("automatic") else "Custom",
+            custom_td=custom_td,
+        )
+    target_tvd = float(rkb) - float(target_z)
+    hd_target = math.hypot(float(target_n) - float(surface_n), float(target_e) - float(surface_e))
+    if method == "KOP + Inclination":
+        if kop is None or target_inc is None:
+            raise ValueError("KOP and target inclination are required for this design method.")
+        bur = _bur_from_kop_inc(target_tvd, hd_target, kop, target_inc)
+    elif method == "KOP + BUR":
+        if kop is None or bur is None:
+            raise ValueError("KOP and BUR are required for this design method.")
+        target_inc = _inc_from_kop_bur(target_tvd, hd_target, kop, bur)
+    elif method == "Inclination + BUR":
+        if target_inc is None or bur is None:
+            raise ValueError("Target inclination and BUR are required for this design method.")
+        kop = _kop_from_inc_bur(target_tvd, target_inc, bur)
+    else:
+        raise ValueError(f"Unknown design method: {method}")
+    planned = plan_j_type_design(
+        surface_n, surface_e, rkb, target_n, target_e, target_z,
+        kop, bur, target_inc, td_mode=td_mode, custom_td=custom_td,
+    )
+    planned["info"]["bur"] = float(bur)
+    planned["info"]["target_inc"] = float(target_inc)
+    planned["info"]["kop"] = float(kop)
+    return planned

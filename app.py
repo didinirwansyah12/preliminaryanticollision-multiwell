@@ -39,6 +39,8 @@ from trajectory import (
     phase2_summary_from_frame,
     plan_nudged_design,
 )
+import multiwell
+importlib.reload(multiwell)
 
 
 
@@ -443,14 +445,36 @@ def _plotly_figure_to_rl(fig, width_mm=165):
     img.drawHeight = img.drawWidth * h / w
     return img
 
+def _plot_ymax(values, floor, *, focus="max"):
+    """Keep the usual 0–floor scale, and open it only when the data needs more room.
+
+    ``focus="max"`` fits the whole curve (center-to-center distance).
+    ``focus="min"`` fits the lowest values (separation factor), so a shallow
+    spike does not flatten the screening thresholds.
+    """
+    finite = pd.to_numeric(pd.Series(values), errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+    if finite.empty:
+        return float(floor)
+    if focus == "min":
+        low = float(finite.min())
+        ceiling = max(float(floor), low * 2.2)
+        if ceiling <= float(floor):
+            return float(floor)
+        return float(math.ceil(ceiling / 5.0) * 5.0)
+    peak = float(finite.max())
+    if peak <= float(floor) * 0.92:
+        return float(floor)
+    return float(math.ceil(peak * 1.15 / 10.0) * 10.0)
+
+
 def _plot_ctc_sf(phase3_details, color_map, metric="ctc"):
     df = phase3_details.copy()
     if metric == "ctc":
         ycol, ylabel, title = "Center Distance (m)", "CtC (m)", "CENTER-TO-CENTER DISTANCE"
-        ymin, ymax = 0, 100
+        ymin, ymax = 0, _plot_ymax(df["Center Distance (m)"] if "Center Distance (m)" in df.columns else [], 100)
     else:
         ycol, ylabel, title = "Separation Factor", "SF", "SEPARATION FACTOR"
-        ymin, ymax = 0, 10
+        ymin, ymax = 0, _plot_ymax(df["Separation Factor"] if "Separation Factor" in df.columns else [], 10, focus="min")
     df["New Well MD (m)"] = pd.to_numeric(df["New Well MD (m)"], errors="coerce")
     df[ycol] = pd.to_numeric(df[ycol], errors="coerce")
     df = df.dropna(subset=["New Well MD (m)", ycol])
@@ -509,7 +533,7 @@ def _plot_ctc_sf_combined(phase3_details, color_map):
     ax_ctc.set_title("CENTER-TO-CENTER DISTANCE", fontweight="bold", fontsize=11)
     ax_ctc.set_xlabel("New Well MD (m)", fontsize=9)
     ax_ctc.set_ylabel("CtC (m)", fontsize=9)
-    ax_ctc.set_ylim(0, 100)
+    ax_ctc.set_ylim(0, _plot_ymax(df["Center Distance (m)"], 100))
     ax_ctc.grid(True, linestyle=":", alpha=0.6)
     ax_ctc.legend(fontsize=7, ncol=2, loc="upper center")
 
@@ -535,7 +559,7 @@ def _plot_ctc_sf_combined(phase3_details, color_map):
     ax_sf.set_title("SEPARATION FACTOR", fontweight="bold", fontsize=11)
     ax_sf.set_xlabel("New Well MD (m)", fontsize=9)
     ax_sf.set_ylabel("SF", fontsize=9)
-    ax_sf.set_ylim(0, 10)
+    ax_sf.set_ylim(0, _plot_ymax(df["Separation Factor"], 10, focus="min"))
     ax_sf.grid(True, linestyle=":", alpha=0.6)
     ax_sf.legend(fontsize=7, ncol=2, loc="upper center")
 
@@ -677,6 +701,12 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
         ]
         if project.get("trajectory_source"):
             traj.insert(1, ["Trajectory source", str(project["trajectory_source"])])
+        if project.get("profile"):
+            traj.append(["Profile", str(project["profile"])])
+        if project.get("dor") not in (None, "", "—"):
+            traj.append(["Drop rate (DOR)", f"{_fmt(project.get('dor'))} deg/30m"])
+        if project.get("final_inc") not in (None, "", "—"):
+            traj.append(["Final inclination", f"{_fmt(project.get('final_inc'))}°"])
         if project.get("nudge"):
             traj.append(["Nudging", str(project["nudge"])])
         story.append(_pdf_table(traj, widths=[65*mm, 85*mm], font_size=8))
@@ -943,90 +973,31 @@ def clear_downstream_results():
         st.session_state.pop(key, None)
 
 
-def store_new_well_trajectory(summary, detailed, info, inputs, geom, survey, surface_xyz, source, nudge=None):
-    """Save a new-well design. ``nudge`` is the design nudge applied with that calculation."""
-    st.session_state["p3_summary"] = summary
-    st.session_state["p3_detailed"] = detailed
-    st.session_state["p3_info"] = info
-    st.session_state["p3_inputs"] = inputs
-    st.session_state["p3_geom"] = geom
-    st.session_state["p3_source"] = source
-    st.session_state["p3_base_summary"] = summary.copy()
-    st.session_state["p3_base_detailed"] = detailed.copy()
-    st.session_state["p3_base_info"] = dict(info)
-    st.session_state["p3_base_inputs"] = dict(inputs)
-    st.session_state["p3_base_geom"] = dict(geom)
-    st.session_state["p3_base_survey"] = survey[["MD", "Inclination", "Azimuth"]].copy()
-    st.session_state["p3_base_surface"] = tuple(float(v) for v in surface_xyz)
-    st.session_state["p3_nudge"] = dict(nudge) if nudge else None
+def clear_analysis_state():
+    """Drop calculated wells and every result that depends on them."""
+    for key in (
+        "wells",
+        "result",
+        "p3_summary",
+        "p3_detailed",
+        "p3_info",
+        "p3_inputs",
+        "p3_geom",
+        "p3_source",
+        "p3_nudge",
+        "analysis_subject",
+        "analysis_offsets",
+        "offset_default_for",
+        "analysis_signature",
+        "_edit_bound",
+        "staged_header",
+        "staged_survey",
+        "staged_design",
+        "loaded_excel_id",
+        "saved_phase3",
+    ):
+        st.session_state.pop(key, None)
     clear_downstream_results()
-
-
-def remembered_number(label, key, default, **kwargs):
-    """Number input whose value can be restored from a saved session."""
-    if key not in st.session_state:
-        st.session_state[key] = default
-    return st.number_input(label, key=key, **kwargs)
-
-
-def remembered_radio(label, options, key, default, **kwargs):
-    if key not in st.session_state:
-        st.session_state[key] = default
-    return st.radio(label, options, key=key, **kwargs)
-
-
-def remembered_checkbox(label, key, default=False, **kwargs):
-    if key not in st.session_state:
-        st.session_state[key] = bool(default)
-    return st.checkbox(label, key=key, **kwargs)
-
-
-def remembered_text(label, key, default="", **kwargs):
-    if key not in st.session_state:
-        st.session_state[key] = default
-    return st.text_input(label, key=key, **kwargs)
-
-
-def render_enable_nudging():
-    """Nudge controls shown before the main design parameters. Returns ``(enabled, params)``."""
-    enabled = remembered_checkbox("Enable nudging", "p3_enable_nudge", False)
-    if not enabled:
-        return False, None
-    st.caption(
-        "Drill vertical from surface to the nudge start depth, then build at the nudge BUR "
-        "toward the nudge azimuth until the nudge inclination is reached. "
-        "Hold that attitude if the main-design KOP is deeper. "
-        "The main design then builds and turns, by minimum curvature, on to the target. "
-        "Its KOP must be below the end of the nudge."
-    )
-    nudge_c1, nudge_c2, nudge_c3, nudge_c4 = st.columns(4)
-    with nudge_c1:
-        start_md = remembered_number(
-            "Nudge start depth (m MD)", "p3_nudge_start", 200.0,
-            min_value=0.0, step=10.0, format="%.2f",
-        )
-    with nudge_c2:
-        azimuth = remembered_number(
-            "Nudge azimuth (deg)", "p3_nudge_azimuth", 35.0,
-            min_value=0.0, max_value=360.0, step=1.0, format="%.2f",
-        )
-    with nudge_c3:
-        inclination = remembered_number(
-            "Nudge inclination (deg)", "p3_nudge_inc", 8.0,
-            min_value=0.1, max_value=89.0, step=0.5, format="%.2f",
-            help="Inclination at the end of the nudge.",
-        )
-    with nudge_c4:
-        bur = remembered_number(
-            "Nudge BUR (deg/30m)", "p3_nudge_bur", 2.0,
-            min_value=0.1, step=0.1, format="%.2f",
-        )
-    return True, {
-        "start_md": float(start_md),
-        "azimuth": float(azimuth),
-        "inc": float(inclination),
-        "bur": float(bur),
-    }
 
 
 WORK_DEFAULTS = {
@@ -1068,77 +1039,150 @@ WORK_DEFAULTS = {
 }
 
 
-def _plain_json(value):
-    if isinstance(value, dict):
-        return {str(k): _plain_json(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain_json(v) for v in value]
-    if isinstance(value, (np.integer,)):
-        return int(value)
-    if isinstance(value, (np.floating,)):
-        return float(value)
-    if isinstance(value, (np.bool_,)):
-        return bool(value)
-    return value
+def remembered_number(label, key, default, **kwargs):
+    """Number input whose value can be restored from a saved session."""
+    if key not in st.session_state:
+        st.session_state[key] = default
+    return st.number_input(label, key=key, **kwargs)
 
 
-def frame_to_jsonable(df):
-    if df is None:
-        return None
-    clean = df.copy()
-    records = clean.astype(object).where(pd.notnull(clean), None).to_dict(orient="list")
-    return {"columns": list(clean.columns), "data": _plain_json(records)}
+def remembered_radio(label, options, key, default, **kwargs):
+    if key not in st.session_state:
+        st.session_state[key] = default
+    return st.radio(label, options, key=key, **kwargs)
 
 
-def frame_from_jsonable(payload):
-    if not payload:
-        return None
-    return pd.DataFrame(payload.get("data", {}), columns=payload.get("columns"))
+def remembered_checkbox(label, key, default=False, **kwargs):
+    if key not in st.session_state:
+        st.session_state[key] = bool(default)
+    return st.checkbox(label, key=key, **kwargs)
+
+
+def remembered_text(label, key, default="", **kwargs):
+    if key not in st.session_state:
+        st.session_state[key] = default
+    return st.text_input(label, key=key, **kwargs)
+
+
+def _editor_default(spec):
+    """Fill missing design numbers so the editor widgets always have a value."""
+    filled = dict(spec)
+    defaults = {
+        "kop": 700.0,
+        "inc": 30.0,
+        "bur": 2.0,
+        "dor": 2.0,
+        "final_inc": 0.0,
+        "custom_td": 3000.0,
+        "nudge_start": 200.0,
+        "nudge_azi": 35.0,
+        "nudge_inc": 8.0,
+        "nudge_bur": 2.0,
+        "rig": 0.0,
+    }
+    for key, value in defaults.items():
+        if filled.get(key) is None:
+            filled[key] = value
+    if filled.get("td_mode") not in ("Automatic", "Custom"):
+        filled["td_mode"] = "Automatic"
+    if filled.get("profile") not in ("J-Type", "S-Type"):
+        filled["profile"] = "J-Type"
+    if filled.get("method") not in ("KOP + Inclination", "KOP + BUR", "Inclination + BUR"):
+        filled["method"] = "KOP + Inclination"
+    filled["nudge"] = bool(filled.get("nudge"))
+    return filled
+
+
+def _bind_editor(record):
+    spec = _editor_default(record.get("design") or multiwell.infer_design(record))
+    for key, value in spec.items():
+        st.session_state[f"ed_{key}"] = value
+    st.session_state["_edit_bound"] = record["name"]
+
+
+def _editor_spec():
+    profile = st.session_state["ed_profile"]
+    method = st.session_state["ed_method"]
+    return {
+        "profile": profile,
+        "surface_n": float(st.session_state["ed_surface_n"]),
+        "surface_e": float(st.session_state["ed_surface_e"]),
+        "ground": float(st.session_state["ed_ground"]),
+        "rig": float(st.session_state["ed_rig"]),
+        "target_n": float(st.session_state["ed_target_n"]),
+        "target_e": float(st.session_state["ed_target_e"]),
+        "target_z": float(st.session_state["ed_target_z"]),
+        "method": method,
+        "kop": None if method == "Inclination + BUR" else float(st.session_state["ed_kop"]),
+        "inc": None if method == "KOP + BUR" else float(st.session_state["ed_inc"]),
+        "bur": None if method == "KOP + Inclination" else float(st.session_state["ed_bur"]),
+        "dor": float(st.session_state["ed_dor"]) if profile == "S-Type" else None,
+        "final_inc": float(st.session_state["ed_final_inc"]) if profile == "S-Type" else None,
+        "nudge": bool(st.session_state["ed_nudge"]),
+        "nudge_start": float(st.session_state["ed_nudge_start"]),
+        "nudge_azi": float(st.session_state["ed_nudge_azi"]),
+        "nudge_inc": float(st.session_state["ed_nudge_inc"]),
+        "nudge_bur": float(st.session_state["ed_nudge_bur"]),
+        "td_mode": st.session_state["ed_td_mode"],
+        "custom_td": float(st.session_state["ed_custom_td"]) if st.session_state["ed_td_mode"] == "Custom" else None,
+    }
+
+
+def p3_excel_bytes(summary, detailed, inputs):
+    bio = io.BytesIO()
+    with pd.ExcelWriter(bio, engine="openpyxl") as writer:
+        pd.DataFrame(list(inputs.items()), columns=["Input", "Value"]).to_excel(
+            writer, sheet_name="Design Inputs", index=False
+        )
+        summary.to_excel(writer, sheet_name="Summary", index=False)
+        detailed.to_excel(writer, sheet_name="Detailed Survey", index=False)
+    return bio.getvalue()
 
 
 def build_saved_work():
-    """Serialize the current inputs and uploaded tables."""
+    """Serialize the multi-well session. Version 1 files can still be loaded."""
     inputs = {
-        key: _plain_json(st.session_state.get(key, default))
+        key: multiwell._plain_json(st.session_state.get(key, default))
         for key, default in WORK_DEFAULTS.items()
     }
-    return {
-        "version": 1,
-        "inputs": inputs,
-        "offset_header": frame_to_jsonable(st.session_state.get("saved_offset_header")),
-        "offset_survey": frame_to_jsonable(st.session_state.get("saved_offset_survey")),
-        "new_well_header": frame_to_jsonable(st.session_state.get("saved_new_well_header")),
-        "new_well_survey": frame_to_jsonable(st.session_state.get("saved_new_well_survey")),
-        "phase3_was_run": "phase3_summary" in st.session_state,
-    }
+    wells = st.session_state.get("wells") or {}
+    return multiwell.wells_to_document(
+        wells,
+        inputs,
+        st.session_state.get("analysis_subject"),
+        st.session_state.get("analysis_offsets") or [],
+        "phase3_summary" in st.session_state,
+    )
 
 
 def apply_saved_work(document):
-    """Restore inputs and uploaded tables. The caller recalculates on the next run."""
-    if not isinstance(document, dict) or document.get("version") != 1:
-        raise ValueError("This file is not a saved anti-collision session.")
-    incoming = document.get("inputs") or {}
+    """Restore a version 2 multi-well file, or a version 1 single-well file."""
+    wells, inputs, subject, offsets, phase3, warning = multiwell.document_to_state(document)
     for key, default in WORK_DEFAULTS.items():
-        st.session_state[key] = incoming.get(key, default)
-    st.session_state["saved_offset_header"] = frame_from_jsonable(document.get("offset_header"))
-    st.session_state["saved_offset_survey"] = frame_from_jsonable(document.get("offset_survey"))
-    st.session_state["saved_new_well_header"] = frame_from_jsonable(document.get("new_well_header"))
-    st.session_state["saved_new_well_survey"] = frame_from_jsonable(document.get("new_well_survey"))
-    header = st.session_state["saved_offset_header"]
-    survey = st.session_state["saved_offset_survey"]
-    if header is not None and survey is not None and not header.empty and not survey.empty:
-        st.session_state["result"] = calculate_all_wells(header, survey)
-    else:
-        st.session_state.pop("result", None)
-    st.session_state["recalculate_work"] = True
-    st.session_state["saved_phase3"] = bool(document.get("phase3_was_run"))
+        if key in inputs:
+            st.session_state[key] = inputs[key]
+        else:
+            st.session_state[key] = default
+    st.session_state["wells"] = wells
+    st.session_state["analysis_subject"] = subject
+    st.session_state["analysis_offsets"] = list(offsets)
+    st.session_state["offset_default_for"] = subject
+    st.session_state["saved_phase3"] = bool(phase3)
+    st.session_state["restore_warning"] = warning
     st.session_state["work_restored"] = True
-    st.session_state["entry_mode"] = "upload"
+    st.session_state["entry_mode"] = "new"
+    st.session_state["analysis_signature"] = None
+    st.session_state["_edit_bound"] = None
     clear_downstream_results()
 
 
 def run_phase3_screening(offset_rate_azi, offset_rate_inc, new_rate_azi, new_rate_inc):
-    """Run the preliminary anti-collision screen from the trajectories in session."""
+    """Screen the selected subject well against the chosen offset wells."""
+    if "p3_detailed" not in st.session_state:
+        raise ValueError("Calculate the wells and choose a subject well first.")
+    offset_df = st.session_state.get("result")
+    if offset_df is None or offset_df.empty:
+        raise ValueError("Choose at least one offset well.")
     new_df = st.session_state["p3_detailed"].copy()
     new_df["Well"] = "New Well"
     new_df["X"] = new_df["Easting"].astype(float)
@@ -1147,8 +1191,7 @@ def run_phase3_screening(offset_rate_azi, offset_rate_inc, new_rate_azi, new_rat
     new_df["Inclination"] = new_df["Inclination"].astype(float)
     new_df["Azimuth"] = new_df["Azimuth"].astype(float)
     new_df["TVD"] = new_df["TVD"].astype(float)
-    new_df["DLS"] = new_df.get("BUR", 0.0)
-    offset_df = st.session_state["result"].copy()
+    new_df["DLS"] = new_df["BUR"] if "BUR" in new_df.columns else new_df.get("DLS", 0.0)
     combined_df = pd.concat(
         [
             offset_df,
@@ -1167,6 +1210,7 @@ def run_phase3_screening(offset_rate_azi, offset_rate_inc, new_rate_azi, new_rat
             "new": (float(new_rate_azi), float(new_rate_inc)),
         },
     )
+    subject = st.session_state.get("analysis_subject") or "subject well"
     phase3_summary, phase3_details = preliminary_anti_collision(
         uncertainty_result[
             uncertainty_result["Well"].astype(str).str.strip().str.lower() == "new well"
@@ -1179,12 +1223,232 @@ def run_phase3_screening(offset_rate_azi, offset_rate_inc, new_rate_azi, new_rat
     )
     if phase3_summary.empty:
         raise ValueError(
-            "Tidak ada pasangan New Well vs Offset Well yang dapat dihitung "
-            "pada rentang TVDSS yang sama."
+            f"No {subject} vs offset pair can be screened on a shared TVDSS range."
         )
     st.session_state["uncertainty_result"] = uncertainty_result
     st.session_state["phase3_summary"] = phase3_summary
     st.session_state["phase3_details"] = phase3_details
+
+
+def publish_selection(wells, subject, offsets):
+    """Point the existing trajectory and anti-collision views at the chosen wells."""
+    record = wells[subject]
+    st.session_state["p3_summary"] = record["summary"]
+    st.session_state["p3_detailed"] = record["detailed"]
+    st.session_state["p3_info"] = record["info"]
+    st.session_state["p3_inputs"] = record["inputs"]
+    st.session_state["p3_geom"] = record["geom"]
+    st.session_state["p3_source"] = record.get("p3_source") or "Excel upload"
+    st.session_state["p3_nudge"] = record.get("nudge")
+    st.session_state["p3_traj_source"] = "Multi-well"
+    if offsets:
+        st.session_state["result"] = multiwell.concat_trajectories(wells, offsets)
+    else:
+        st.session_state.pop("result", None)
+    linked = st.session_state.get("project_new_well_linked")
+    current = st.session_state.get("project_new_well", "")
+    if current in ("", None, linked, "PTH-V-7D"):
+        st.session_state["project_new_well"] = subject
+    st.session_state["project_new_well_linked"] = subject
+
+
+def render_all_wells_overview(wells):
+    """Plan, 3D and summary for every uploaded well, using the current version of each."""
+    result = multiwell.concat_trajectories(wells, list(wells))
+    st.subheader("Calculated trajectories")
+    st.dataframe(
+        result[["Well", "MD", "Inclination", "Azimuth", "TVD", "X", "Y", "Z", "DLS"]],
+        width="stretch",
+        hide_index=True,
+    )
+    well_color_map = build_well_color_map(result)
+    st.subheader("Plan view — all wells")
+    fig_plan = go.Figure()
+    for well, df in result.groupby("Well", sort=False):
+        fig_plan.add_trace(go.Scatter(
+            x=df["X"], y=df["Y"], mode="lines+markers", name=str(well),
+            marker=dict(size=2),
+            line=dict(width=3, color=well_color_map.get(str(well))),
+            hovertemplate=(
+                f"<b>{well}</b><br>MD=%{{customdata[0]:.1f}} m<br>"
+                "TVD=%{customdata[1]:.1f} m<br>X=%{x:.1f} m<br>Y=%{y:.1f} m<extra></extra>"
+            ),
+            customdata=df[["MD", "TVD"]].values,
+        ))
+    fig_plan.update_layout(xaxis_title="X / Easting", yaxis_title="Y / Northing", yaxis_scaleanchor="x", height=600)
+    st.plotly_chart(fig_plan, width="stretch")
+
+    st.subheader("3D view — all wells")
+    fig3d = go.Figure()
+    for well, df in result.groupby("Well", sort=False):
+        fig3d.add_trace(go.Scatter3d(
+            x=df["X"], y=df["Y"], z=df["Z"], mode="lines+markers", name=str(well),
+            marker=dict(size=2),
+            line=dict(width=4, color=well_color_map.get(str(well))),
+            hovertemplate=(
+                f"<b>{well}</b><br>MD=%{{customdata[0]:.1f}} m<br>TVD=%{{customdata[1]:.1f}} m<br>"
+                "X=%{x:.1f} m<br>Y=%{y:.1f} m<br>Z=%{z:.1f} m<extra></extra>"
+            ),
+            customdata=df[["MD", "TVD"]].values,
+        ))
+    fig3d.update_layout(
+        height=700,
+        scene=dict(xaxis_title="X / Easting", yaxis_title="Y / Northing", zaxis_title="Z / Elevation", aspectmode="data"),
+    )
+    st.plotly_chart(fig3d, width="stretch")
+
+    summary_rows = [multiwell._summary_row(wells[name]) for name in wells]
+    st.subheader("Well summary")
+    st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
+    st.download_button(
+        "Download surveys for all wells",
+        data=multiwell.export_workbook(wells),
+        file_name="all_wells_surveys.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="download_all_surveys",
+        help="Well_Header, Survey, Design and Summary. Edited wells use their updated trajectory. "
+             "The file can be uploaded again in step 1.",
+    )
+
+
+def render_well_editor(wells):
+    """Edit surface, target and design parameters for one well, then store the new trajectory."""
+    st.header("Edit a well")
+    st.caption(
+        "Pick any uploaded well. Surface and target coordinates are filled from that well, "
+        "together with the J-type, S-type and nudge design parameters. "
+        "Recalculate stores an updated version of that well. "
+        "Run anti-collision again to screen the updated trajectory."
+    )
+    names = list(wells)
+    if st.session_state.get("edit_well_name") not in names:
+        st.session_state["edit_well_name"] = names[0]
+    edit_name = st.selectbox("Well to edit", names, key="edit_well_name")
+    record = wells[edit_name]
+    if st.session_state.get("_edit_bound") != edit_name:
+        _bind_editor(record)
+    version = "Updated trajectory" if record.get("updated") else (
+        "Design" if record.get("source") == "design" else "Uploaded survey"
+    )
+    st.caption(f"Current version: {version}.")
+    notice = st.session_state.pop("edit_notice", None)
+    if notice:
+        st.success(notice)
+
+    st.subheader("Surface point")
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.number_input("Northing (m)", key="ed_surface_n", format="%.2f")
+    with c2:
+        st.number_input("Easting (m)", key="ed_surface_e", format="%.2f")
+    with c3:
+        st.number_input("Ground Level (mASL)", key="ed_ground", format="%.2f")
+    with c4:
+        st.number_input("Rig Elevation (m)", key="ed_rig", format="%.2f")
+    rkb = float(st.session_state["ed_ground"]) + float(st.session_state["ed_rig"])
+    st.write(f"**RKB Elevation, mASL:** {rkb:,.2f}")
+
+    st.subheader("Subsurface target")
+    t1, t2, t3 = st.columns(3)
+    with t1:
+        st.number_input("Target Northing (m)", key="ed_target_n", format="%.2f")
+    with t2:
+        st.number_input("Target Easting (m)", key="ed_target_e", format="%.2f")
+    with t3:
+        st.number_input("Target Depth (mASL)", key="ed_target_z", format="%.2f")
+
+    st.subheader("Design parameters")
+    st.radio("Profile", ["J-Type", "S-Type"], key="ed_profile", horizontal=True)
+    nudge_on = st.checkbox("Enable nudging", key="ed_nudge")
+    if nudge_on:
+        st.caption(
+            "Drill vertical from surface to the nudge start depth, then build at the nudge BUR "
+            "toward the nudge azimuth until the nudge inclination is reached. "
+            "Hold that attitude if the main-design KOP is deeper. "
+            "The main design then builds on to the target. Its KOP must be below the end of the nudge."
+        )
+        n1, n2, n3, n4 = st.columns(4)
+        with n1:
+            st.number_input("Nudge start depth (m MD)", key="ed_nudge_start", min_value=0.0, step=10.0, format="%.2f")
+        with n2:
+            st.number_input("Nudge azimuth (deg)", key="ed_nudge_azi", min_value=0.0, max_value=360.0, step=1.0, format="%.2f")
+        with n3:
+            st.number_input("Nudge inclination (deg)", key="ed_nudge_inc", min_value=0.1, max_value=89.0, step=0.5, format="%.2f")
+        with n4:
+            st.number_input("Nudge BUR (deg/30m)", key="ed_nudge_bur", min_value=0.1, step=0.1, format="%.2f")
+
+    st.markdown("**Main design**")
+    method = st.radio(
+        "Calculation Method",
+        ["KOP + Inclination", "KOP + BUR", "Inclination + BUR"],
+        key="ed_method",
+    )
+    d1, d2, d3 = st.columns(3)
+    if method == "KOP + Inclination":
+        with d1:
+            st.number_input("KOP (m)", key="ed_kop", min_value=0.0, step=10.0, format="%.2f")
+        with d2:
+            st.number_input("Target Inclination (deg)", key="ed_inc", min_value=0.1, max_value=89.0, step=1.0, format="%.2f")
+        with d3:
+            st.caption("BUR is solved when you recalculate.")
+    elif method == "KOP + BUR":
+        with d1:
+            st.number_input("KOP (m)", key="ed_kop", min_value=0.0, step=10.0, format="%.2f")
+        with d2:
+            st.number_input("BUR (deg/30m)", key="ed_bur", min_value=0.01, step=0.1, format="%.2f")
+        with d3:
+            st.caption("Hold inclination is solved when you recalculate.")
+    else:
+        with d1:
+            st.number_input("Target Inclination (deg)", key="ed_inc", min_value=0.1, max_value=89.0, step=1.0, format="%.2f")
+        with d2:
+            st.number_input("BUR (deg/30m)", key="ed_bur", min_value=0.01, step=0.1, format="%.2f")
+        with d3:
+            st.caption("KOP is solved when you recalculate.")
+
+    if st.session_state["ed_profile"] == "S-Type":
+        st.caption("S-type holds the build inclination, then drops to the final inclination at the target.")
+        s1, s2 = st.columns(2)
+        with s1:
+            st.number_input("Drop rate DOR (deg/30m)", key="ed_dor", min_value=0.01, step=0.1, format="%.2f")
+        with s2:
+            st.number_input("Final inclination after drop (deg)", key="ed_final_inc", min_value=0.0, max_value=89.0, step=1.0, format="%.2f")
+
+    st.radio("TD Mode", ["Automatic", "Custom"], key="ed_td_mode", horizontal=True)
+    if st.session_state["ed_td_mode"] == "Custom":
+        st.number_input("Custom TD (m MD)", key="ed_custom_td", min_value=0.0, step=30.0, format="%.2f")
+
+    action_left, action_right = st.columns(2)
+    with action_left:
+        recalculate = st.button("Recalculate this well", type="primary", width="stretch", key="edit_recalculate")
+    with action_right:
+        restore = st.button("Restore uploaded version", width="stretch", key="edit_restore")
+    if recalculate:
+        try:
+            updated = multiwell.apply_design(record, _editor_spec())
+            wells[edit_name] = updated
+            st.session_state["wells"] = wells
+            st.session_state["_edit_bound"] = None
+            st.session_state["analysis_signature"] = None
+            st.session_state["edit_notice"] = (
+                f"{edit_name} was recalculated and stored as the updated trajectory. "
+                "Run anti-collision again to use it."
+            )
+            clear_downstream_results()
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Trajectory tidak dapat dibuat: {exc}")
+    if restore:
+        try:
+            wells[edit_name] = multiwell.restore_original(record)
+            st.session_state["wells"] = wells
+            st.session_state["_edit_bound"] = None
+            st.session_state["analysis_signature"] = None
+            st.session_state["edit_notice"] = f"{edit_name} was restored to the uploaded version."
+            clear_downstream_results()
+            st.rerun()
+        except Exception as exc:
+            st.error(str(exc))
 
 
 st.set_page_config(
@@ -1193,7 +1457,6 @@ st.set_page_config(
     layout="wide",
 )
 
-# Tool header with the same icon used for the browser favicon.
 if os.path.exists(FAVICON_PATH):
     try:
         with open(FAVICON_PATH, "rb") as _f:
@@ -1203,7 +1466,7 @@ if os.path.exists(FAVICON_PATH):
             <div style="display:flex; align-items:center; gap:14px; margin-top:-8px; margin-bottom:4px;">
                 <img src="data:image/png;base64,{_icon_b64}"
                      style="width:54px; height:54px; object-fit:contain; flex:0 0 54px;">
-                <div style="font-size:2.55rem; line-height:1.15; font-weight:700; color:#FAFAFA;">
+                <div style="font-size:2.55rem; line-height:1.15; font-weight:700;">
                     Preliminary Anti-Collision Tool
                 </div>
             </div>
@@ -1216,14 +1479,15 @@ else:
     st.title("Preliminary Anti-Collision Tool")
 
 st.caption(
-    "Phase 1 — Offset Well Data | Phase 2 — New Well Trajectory | Phase 3 — Anti-Collision Analysis"
+    "1 — Upload all wells  |  2 — Calculate trajectories  |  "
+    "3 — Choose the subject well and its offsets  |  4 — Anti-collision  |  5 — Edit a well"
 )
-
 st.info(
     "This prototype is intended for preliminary assessment only. "
     "It is not a replacement for detailed directional drilling / "
     "anti-collision analysis."
 )
+
 
 def _show_saved_work_uploader():
     """JSON uploader for a previously downloaded session."""
@@ -1253,7 +1517,7 @@ if not st.session_state.get("entry_mode"):
             st.session_state["work_restored"] = False
             st.rerun()
     with choice_right:
-        if st.button("Analyze new well", type="primary", width="stretch", key="choose_analyze_new"):
+        if st.button("Start analysis", type="primary", width="stretch", key="choose_analyze_new"):
             st.session_state["entry_mode"] = "new"
             st.rerun()
     st.stop()
@@ -1261,7 +1525,9 @@ if not st.session_state.get("entry_mode"):
 start_bar, download_bar = st.columns([1, 2])
 with start_bar:
     if st.button("Start over", key="start_over", width="stretch"):
+        clear_analysis_state()
         st.session_state.pop("entry_mode", None)
+        st.session_state.pop("work_restored", None)
         st.rerun()
 with download_bar:
     st.download_button(
@@ -1275,43 +1541,27 @@ with download_bar:
 
 if st.session_state.get("entry_mode") == "upload" and not st.session_state.get("work_restored"):
     st.subheader("Upload previous work")
-    st.caption("Choose the JSON file saved with Download work. The inputs are restored and the well is recalculated.")
+    st.caption("Choose a JSON file saved with Download work. Version 2 multi-well files and version 1 single-well files are accepted.")
     _show_saved_work_uploader()
     st.stop()
 
-def create_offset_well_template():
-    """Create a blank Excel template matching the required offset-well input format."""
-    bio = io.BytesIO()
-    with pd.ExcelWriter(bio, engine="openpyxl") as writer:
-        pd.DataFrame(columns=["Well", "X", "Y", "Z"]).to_excel(
-            writer, sheet_name="Well_Header", index=False
-        )
-        pd.DataFrame(columns=["Well", "MD", "Inclination", "Azimuth"]).to_excel(
-            writer, sheet_name="Survey", index=False
-        )
+if st.session_state.get("restore_warning"):
+    st.warning(st.session_state["restore_warning"])
 
-        # Light formatting so the template is immediately understandable.
-        wb = writer.book
-        for ws in [wb["Well_Header"], wb["Survey"]]:
-            ws.freeze_panes = "A2"
-            from openpyxl.styles import Font
-            for cell in ws[1]:
-                cell.font = Font(bold=True)
-            for column_cells in ws.columns:
-                max_len = max(len(str(cell.value or "")) for cell in column_cells)
-                ws.column_dimensions[column_cells[0].column_letter].width = max(12, max_len + 3)
-
-    bio.seek(0)
-    return bio.getvalue()
-
-
-template_data = create_offset_well_template()
-
+st.header("1. Upload all wells")
+st.write(
+    "Upload every well in one workbook, using the same sheets as the offset-well template. "
+    "Well_Header X is Easting, Y is Northing and Z is surface elevation. "
+    "Survey rows are calculated with the minimum-curvature method. "
+    "A Design row plans that well as a J-type or S-type, with an optional nudge, instead of using its survey."
+)
+template_data = multiwell.template_bytes()
 col_upload, col_template = st.columns([3, 1])
 with col_upload:
     uploaded = st.file_uploader(
-        "Upload Offset Well Excel File",
+        "Upload wells Excel file",
         type=["xlsx", "xls"],
+        key="wells_upload",
     )
 with col_template:
     st.write("")
@@ -1319,1328 +1569,469 @@ with col_template:
     st.download_button(
         label="📥 Download Excel Template",
         data=template_data,
-        file_name="Offset_Well_Input_Template.xlsx",
+        file_name="Multiwell_Input_Template.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         width="stretch",
-        key="offset_template_download",
+        key="wells_template_download",
     )
 
-if uploaded:
-    try:
-        header_df = pd.read_excel(uploaded, sheet_name="Well_Header")
-        survey_df = pd.read_excel(uploaded, sheet_name="Survey")
-        st.session_state["saved_offset_header"] = header_df
-        st.session_state["saved_offset_survey"] = survey_df
+if uploaded is not None:
+    file_id = getattr(uploaded, "file_id", None) or f"{uploaded.name}:{getattr(uploaded, 'size', len(uploaded.getvalue()))}"
+    if st.session_state.get("loaded_excel_id") != file_id:
+        try:
+            header_df, survey_df, design_df = multiwell.read_workbook(uploaded)
+            st.session_state["staged_header"] = header_df
+            st.session_state["staged_survey"] = survey_df
+            st.session_state["staged_design"] = design_df
+            st.session_state["loaded_excel_id"] = file_id
+        except Exception as exc:
+            st.session_state.pop("staged_header", None)
+            st.error(f"Input data problem: {exc}")
 
-        st.subheader("1. Uploaded Data")
-        c1, c2 = st.columns(2)
-        with c1:
-            st.write("Well Header")
-            st.dataframe(header_df, width="stretch")
-        with c2:
-            st.write("Survey")
-            st.dataframe(survey_df, width="stretch")
+if st.session_state.get("staged_header") is not None:
+    st.subheader("Uploaded data")
+    preview_cols = st.columns(3 if st.session_state.get("staged_design") is not None else 2)
+    with preview_cols[0]:
+        st.write("Well Header")
+        st.dataframe(st.session_state["staged_header"], width="stretch")
+    with preview_cols[1]:
+        st.write("Survey")
+        staged_survey = st.session_state.get("staged_survey")
+        st.dataframe(staged_survey if staged_survey is not None else pd.DataFrame(), width="stretch")
+    if st.session_state.get("staged_design") is not None:
+        with preview_cols[2]:
+            st.write("Design")
+            st.dataframe(st.session_state["staged_design"], width="stretch")
+    if st.button("Calculate all well trajectories", type="primary", key="calculate_all_wells"):
+        try:
+            st.session_state["wells"] = multiwell.build_wells(
+                st.session_state["staged_header"],
+                st.session_state.get("staged_survey"),
+                st.session_state.get("staged_design"),
+            )
+            for key in (
+                "analysis_subject", "analysis_offsets", "offset_default_for",
+                "analysis_signature", "_edit_bound", "result",
+                "p3_summary", "p3_detailed", "p3_info", "p3_inputs", "p3_geom",
+            ):
+                st.session_state.pop(key, None)
+            clear_downstream_results()
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Input data problem: {exc}")
 
-        if st.button("Calculate Offset Well Trajectories", type="primary"):
-            result = calculate_all_wells(header_df, survey_df)
-            st.session_state["result"] = result
-            st.session_state.pop("uncertainty_result", None)
-            st.session_state.pop("phase3_summary", None)
-            st.session_state.pop("phase3_details", None)
-            st.session_state.pop("p3_summary", None)
-            st.session_state.pop("p3_detailed", None)
-            st.session_state.pop("p3_info", None)
-            st.session_state.pop("p3_inputs", None)
+wells = st.session_state.get("wells") or {}
+if wells:
+    render_all_wells_overview(wells)
 
-    except Exception as e:
-        st.error(f"Input data problem: {e}")
+    st.header("2. Choose the subject well and offset wells")
+    st.caption(
+        "Anti-collision and the PDF use only the subject well and the offset wells you select here. "
+        "Other uploaded wells stay in the project and in the all-wells download."
+    )
+    names = list(wells)
+    if st.session_state.get("analysis_subject") not in names:
+        st.session_state["analysis_subject"] = names[0]
+        st.session_state.pop("offset_default_for", None)
+    subject = st.selectbox("Subject well", names, key="analysis_subject")
+    others = [name for name in names if name != subject]
+    if st.session_state.get("offset_default_for") != subject:
+        st.session_state["analysis_offsets"] = others
+        st.session_state["offset_default_for"] = subject
+    else:
+        st.session_state["analysis_offsets"] = [
+            name for name in st.session_state.get("analysis_offsets", others) if name in others
+        ]
+    offsets = st.multiselect(
+        "Offset wells",
+        others,
+        key="analysis_offsets",
+        help="Defaults to every well except the subject.",
+    )
+    if not offsets:
+        st.warning("Select at least one offset well to run anti-collision.")
 
-if "result" in st.session_state:
-    result = st.session_state["result"]
+    signature = (subject, tuple(offsets))
+    restored_phase3 = bool(st.session_state.get("saved_phase3"))
+    if st.session_state.get("analysis_signature") != signature:
+        if not restored_phase3:
+            clear_downstream_results()
+        st.session_state["analysis_signature"] = signature
+    publish_selection(wells, subject, offsets)
+    if st.session_state.pop("saved_phase3", False) and offsets:
+        try:
+            run_phase3_screening(
+                st.session_state.get("offset_rate_azi", 25.0),
+                st.session_state.get("offset_rate_inc", 15.0),
+                st.session_state.get("new_rate_azi", 25.0),
+                st.session_state.get("new_rate_inc", 15.0),
+            )
+        except Exception as exc:
+            st.error(f"Saved anti-collision could not be rerun: {exc}")
 
-    st.subheader("2. Calculated Trajectory")
+    render_well_editor(wells)
+    st.header(f"Subject well — {subject}")
+    st.caption(
+        "The plots below keep the existing New Well styling. "
+        f"New Well means {subject}. Only the selected offset wells are drawn with it."
+    )
+
+if "p3_summary" in st.session_state and "p3_geom" in st.session_state:
+
+    p3_summary = st.session_state["p3_summary"]
+    p3_detailed = st.session_state["p3_detailed"]
+    p3_info = st.session_state["p3_info"]
+    p3_inputs = st.session_state["p3_inputs"]
+
+    # J-Type plots keep the live target marker until the next calculation.
+    # Uploaded and nudged paths stay on the coordinates saved with that design.
+    use_live_jtype = (
+        st.session_state.get("p3_source") == "J-Type design"
+        and not st.session_state.get("p3_nudge")
+        and st.session_state.get("p3_traj_source") == "J-Type design"
+    )
+    if not use_live_jtype:
+        geom = st.session_state["p3_geom"]
+        p3_surface_n = geom["surface_n"]
+        p3_surface_e = geom["surface_e"]
+        p3_rkb = geom["surface_z"]
+        p3_target_n = geom["target_n"]
+        p3_target_e = geom["target_e"]
+        p3_target_z = geom["target_z"]
+        p3_delta_n = geom["delta_n"]
+        p3_delta_e = geom["delta_e"]
+        p3_hd = geom["hd"]
+        p3_target_tvd = geom["target_tvd"]
+
+    st.header("Trajectory Results Summary")
+
+    p3_target_row = p3_detailed[
+        p3_detailed["Parameter"] == "Target"
+    ]
+
+    if not p3_target_row.empty:
+        tr = p3_target_row.iloc[0]
+    else:
+        nearest = (p3_detailed["TVDSS"] - p3_target_z).abs().idxmin()
+        tr = p3_detailed.loc[nearest]
+    p3_remaining = sqrt(
+        (p3_target_n - tr["Northing"])**2
+        + (p3_target_e - tr["Easting"])**2
+    )
+
+    if (
+        st.session_state.get("p3_source") == "Excel upload"
+        and not st.session_state.get("p3_nudge")
+        and p3_remaining < 0.05
+    ):
+        st.caption(
+            "Uploaded survey is the design trajectory. "
+            "The reference point is the last survey station."
+        )
+    else:
+        st.markdown(
+            f"**Distance to target:** "
+            f"<span style='color:#00c853'>{p3_remaining:.2f} m</span>",
+            unsafe_allow_html=True,
+        )
+
+    p3_excel = p3_excel_bytes(
+        p3_summary, p3_detailed, p3_inputs
+    )
+
+    p3_b1, p3_b2 = st.columns(2)
+
+    with p3_b1:
+        st.download_button(
+            "📥 Download Excel Sheet (Summary)",
+            data=p3_excel,
+            file_name="new_well_trajectory_summary.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="p3_download_summary",
+        )
+
+    with p3_b2:
+        st.download_button(
+            "📥 Download Excel Sheet (Detailed)",
+            data=p3_excel,
+            file_name="new_well_trajectory_detailed.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="p3_download_detailed",
+        )
+
+    p3_display_summary = p3_summary.copy()
+    for col in [
+        "MD", "TVD", "Inc", "Azimuth", "N+", "E+",
+        "Northing", "Easting", "Displacement", "TVDSS", "BUR"
+    ]:
+        p3_display_summary[col] = p3_display_summary[col].map(
+            lambda x: f"{x:,.2f}"
+        )
+
     st.dataframe(
-        result[
-            ["Well", "MD", "Inclination", "Azimuth",
-             "TVD", "X", "Y", "Z", "DLS"]
-        ],
+        p3_display_summary,
         width="stretch",
         hide_index=True,
     )
 
-    st.subheader("3. Plan View")
-    fig_plan = go.Figure()
-    well_color_map = build_well_color_map(result)
-    for well, df in result.groupby("Well"):
-        fig_plan.add_trace(
-            go.Scatter(
-                x=df["X"],
-                y=df["Y"],
-                mode="lines+markers",
-                name=well,
-                marker=dict(size=2),
-                line=dict(width=3, color=well_color_map.get(str(well))),
-                hovertemplate=(
-                    f"<b>{well}</b><br>"
-                    "MD=%{customdata[0]:.1f} m<br>"
-                    "TVD=%{customdata[1]:.1f} m<br>"
-                    "X=%{x:.1f} m<br>"
-                    "Y=%{y:.1f} m<extra></extra>"
-                ),
-                customdata=df[["MD", "TVD"]].values,
-            )
-        )
-    fig_plan.update_layout(
-        xaxis_title="X",
-        yaxis_title="Y",
-        yaxis_scaleanchor="x",
-        height=600,
-    )
-    st.plotly_chart(fig_plan, width="stretch")
+    st.header("Trajectory Visualization")
 
-    st.subheader("4. 3D Well View")
-    fig3d = go.Figure()
-    for well, df in result.groupby("Well"):
-        fig3d.add_trace(
-            go.Scatter3d(
-                x=df["X"],
-                y=df["Y"],
-                z=df["Z"],
-                mode="lines+markers",
-                name=well,
-                marker=dict(size=2),
-                line=dict(width=4, color=well_color_map.get(str(well))),
-                hovertemplate=(
-                    f"<b>{well}</b><br>"
-                    "MD=%{customdata[0]:.1f} m<br>"
-                    "TVD=%{customdata[1]:.1f} m<br>"
-                    "X=%{x:.1f} m<br>"
-                    "Y=%{y:.1f} m<br>"
-                    "Z=%{z:.1f} m<extra></extra>"
-                ),
-                customdata=df[["MD", "TVD"]].values,
-            )
+    p3_vcol, p3_acol = st.columns(2)
+
+    # Static image-style Vertical View.
+    with p3_vcol:
+        fig_v, ax_v = plt.subplots(figsize=(6.2, 10.0))
+
+        ax_v.plot(
+            p3_detailed["Displacement"],
+            p3_detailed["TVD"],
+            color="blue",
+            linewidth=2.5,
+            label="New Well",
+        )
+        ax_v.scatter(
+            [p3_hd],
+            [p3_target_tvd],
+            color="red",
+            marker="x",
+            s=95,
+            linewidths=2.2,
+            label="Target",
+            zorder=5,
         )
 
-    fig3d.update_layout(
-        height=700,
-        scene=dict(
-            xaxis_title="X",
-            yaxis_title="Y",
-            zaxis_title="Z / Elevation",
-            aspectmode="data",
-        ),
-    )
-    st.plotly_chart(fig3d, width="stretch")
-
-    st.subheader("5. Summary")
-    summary = (
-        result.groupby("Well")
-        .agg(
-            Survey_Stations=("MD", "count"),
-            MD_Max_m=("MD", "max"),
-            TVD_Max_m=("TVD", "max"),
-            DLS_Max_deg_30m=("DLS", "max"),
+        max_disp = max(
+            float(p3_detailed["Displacement"].max()),
+            float(p3_hd),
+            1.0,
         )
-        .reset_index()
-    )
-    st.dataframe(summary, width="stretch", hide_index=True)
+        max_tvd = max(
+            float(p3_detailed["TVD"].max()),
+            float(p3_target_tvd),
+            1.0,
+        )
 
-    csv = result.to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "Download Calculated Trajectory CSV",
-        data=csv,
-        file_name="calculated_offset_trajectories.csv",
-        mime="text/csv",
-    )
+        x_step = 250.0
+        y_step = 500.0
+
+        x_max = math.ceil(max_disp / x_step) * x_step
+        y_max = math.ceil(max_tvd / y_step) * y_step
+
+        if x_max <= max_disp + 1e-9:
+            x_max += x_step
+        if y_max <= max_tvd + 1e-9:
+            y_max += y_step
+
+        # Keep a 50 m left-side margin so the vertical section does not sit directly on the Y-axis.
+        ax_v.set_xlim(-50, x_max)
+        ax_v.set_ylim(y_max * 1.04, 0)
+        ax_v.set_xticks(np.arange(0, x_max + 0.1, x_step))
+        ax_v.set_yticks(np.arange(0, y_max + 0.1, y_step))
+
+        ax_v.set_title(
+            "VERTICAL VIEW",
+            fontweight="bold",
+            fontsize=13,
+        )
+        ax_v.set_xlabel("Displacement (m)", fontsize=10)
+        ax_v.set_ylabel("TVD (m)", fontsize=10)
+        ax_v.grid(
+            True,
+            linestyle=":",
+            linewidth=1.0,
+            alpha=0.65,
+        )
+        ax_v.legend(loc="upper right", fontsize=9)
+
+        fig_v.tight_layout()
+        st.pyplot(fig_v, width="stretch")
+        plt.close(fig_v)
+
+    # Static image-style Azimuth View.
+    with p3_acol:
+        fig_a, ax_a = plt.subplots(figsize=(6.2, 6.2))
+
+        ax_a.plot(
+            p3_detailed["E+"],
+            p3_detailed["N+"],
+            color="blue",
+            linewidth=2.5,
+            label="Trajectory",
+        )
+        ax_a.scatter(
+            [p3_delta_e],
+            [p3_delta_n],
+            color="red",
+            marker="x",
+            s=95,
+            linewidths=2.2,
+            label="Target",
+            zorder=5,
+        )
+        ax_a.scatter(
+            [0],
+            [0],
+            color="black",
+            marker="o",
+            s=55,
+            label="Surface (0,0)",
+            zorder=5,
+        )
+
+        max_xy = max(
+            float(np.max(np.abs(p3_detailed["E+"]))),
+            float(np.max(np.abs(p3_detailed["N+"]))),
+            abs(float(p3_delta_e)),
+            abs(float(p3_delta_n)),
+            1.0,
+        )
+
+        xy_step = 200.0
+        xy_limit = math.ceil(max_xy / xy_step) * xy_step
+
+        if xy_limit <= max_xy + 1e-9:
+            xy_limit += xy_step
+
+        ax_a.set_xlim(-xy_limit, xy_limit)
+        ax_a.set_ylim(-xy_limit, xy_limit)
+        ax_a.set_xticks(
+            np.arange(-xy_limit, xy_limit + 0.1, xy_step)
+        )
+        ax_a.set_yticks(
+            np.arange(-xy_limit, xy_limit + 0.1, xy_step)
+        )
+
+        ax_a.set_title(
+            "AZIMUTH VIEW",
+            fontweight="bold",
+            fontsize=13,
+        )
+        ax_a.set_xlabel("E+", fontsize=10)
+        ax_a.set_ylabel("N+", fontsize=10)
+        ax_a.grid(
+            True,
+            linestyle=":",
+            linewidth=1.0,
+            alpha=0.65,
+        )
+        ax_a.set_aspect("equal", adjustable="box")
+        ax_a.legend(loc="upper left", fontsize=9)
+
+        fig_a.tight_layout()
+        st.pyplot(fig_a, width="stretch")
+        plt.close(fig_a)
 
 
-# ======================================================================
-# PHASE 2 — NEW WELL TRAJECTORY
-# ======================================================================
-
-st.divider()
-with st.expander("Phase 2 — New Well Trajectory", expanded=False):
-    st.subheader("Phase 2 — New Well Trajectory")
-    st.write(
-        "Generate a preliminary J-Type trajectory, or upload a design survey "
-        "in the same Excel template used for the offset wells. "
-        "Header X is Easting, header Y is Northing, and Z is surface elevation. "
-        "Enable nudging before the main design parameters to drill vertical, "
-        "build to a nudge inclination and azimuth, then connect that point to the target."
-    )
-
-    traj_source = remembered_radio(
-        "New well trajectory source",
-        ["J-Type design", "Upload Excel design"],
-        "p3_traj_source",
-        "J-Type design",
-        horizontal=True,
-    )
-
-    if traj_source == "Upload Excel design":
-        st.subheader("Upload design trajectory")
+    # ------------------------------------------------------------------
+    # Combined trajectory view for trial-and-error screening.
+    # This intentionally shows trajectories only (no uncertainty envelope).
+    # Phase 3 will handle uncertainty / anti-collision calculations.
+    # ------------------------------------------------------------------
+    if "result" in st.session_state:
+        st.header("New Well vs Offset Wells")
         st.caption(
-            "Use the same workbook as the offset wells. "
-            "Well_Header: Well, X (Easting, m), Y (Northing, m), Z (surface elevation, mASL). "
-            "Survey: Well, MD, Inclination, Azimuth. "
-            "One well from the file becomes the new well. "
-            "The path is calculated with the minimum-curvature method, "
-            "the same method used for the offset wells."
-        )
-        up_c1, up_c2 = st.columns([3, 1])
-        with up_c1:
-            design_file = st.file_uploader(
-                "Upload New Well Excel File",
-                type=["xlsx", "xls"],
-                key="p3_design_upload",
-            )
-        with up_c2:
-            st.write("")
-            st.write("")
-            st.download_button(
-                label="📥 Download New Well Template",
-                data=template_data,
-                file_name="New_Well_Input_Template.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="p3_template_download",
-                width="stretch",
-            )
-
-        design_header = None
-        design_survey = None
-        try:
-            if design_file is not None:
-                design_header = pd.read_excel(design_file, sheet_name="Well_Header")
-                design_survey = pd.read_excel(design_file, sheet_name="Survey")
-            elif st.session_state.get("saved_new_well_survey") is not None:
-                design_header = st.session_state["saved_new_well_header"]
-                design_survey = st.session_state["saved_new_well_survey"]
-            elif st.session_state.get("recalculate_work"):
-                st.session_state["recalculate_work"] = False
-        except Exception as exc:
-            design_header = None
-            design_survey = None
-            st.error(f"Design workbook problem: {exc}")
-
-        if design_header is not None and design_survey is not None:
-            try:
-                design_names = (
-                    design_survey["Well"].dropna().astype(str).str.strip().unique().tolist()
-                    if "Well" in design_survey.columns else []
-                )
-                if not design_names:
-                    raise ValueError("Survey sheet has no well names.")
-                if st.session_state.get("p3_design_well") not in design_names:
-                    st.session_state["p3_design_well"] = design_names[0]
-                design_well = st.selectbox(
-                    "Well to use as the new well",
-                    design_names,
-                    key="p3_design_well",
-                )
-                preview = design_survey[
-                    design_survey["Well"].astype(str).str.strip() == design_well
-                ]
-                st.dataframe(preview, width="stretch", hide_index=True)
-                use_saved_upload = bool(st.session_state.get("recalculate_work"))
-                if st.button(
-                    "Use uploaded trajectory",
-                    type="primary",
-                    width="stretch",
-                    key="p3_use_upload",
-                ) or use_saved_upload:
-                    detailed, survey, surface = load_design_well(
-                        design_header, design_survey, design_well
-                    )
-                    surface_e, surface_n, surface_z = surface
-                    last = detailed.iloc[-1]
-                    geom = make_trajectory_geom(
-                        surface_n, surface_e, surface_z,
-                        float(last["Northing"]), float(last["Easting"]), float(last["TVDSS"]),
-                    )
-                    summary = phase2_summary_from_frame(detailed, [
-                        ("RKB", float(detailed.iloc[0]["MD"])),
-                        ("TD", float(last["MD"])),
-                    ])
-                    info = {
-                        "source": "Excel upload",
-                        "well_name": design_well,
-                        "hd_target": geom["hd"],
-                        "target_tvd": geom["target_tvd"],
-                        "td": float(last["MD"]),
-                        "rkb_elevation": surface_z,
-                        "target_depth_masl": float(last["TVDSS"]),
-                    }
-                    inputs = {
-                        "Trajectory source": "Excel upload",
-                        "Uploaded well name": design_well,
-                        "Surface Northing (m)": surface_n,
-                        "Surface Easting (m)": surface_e,
-                        "Ground Level (mASL)": surface_z,
-                        "Rig Elevation (m)": 0.0,
-                        "RKB Elevation (mASL)": surface_z,
-                        "Target Northing (m)": float(last["Northing"]),
-                        "Target Easting (m)": float(last["Easting"]),
-                        "Target Depth (mASL)": float(last["TVDSS"]),
-                        "Calculation Method": "Uploaded survey (minimum curvature)",
-                    }
-                    st.session_state["saved_new_well_header"] = design_header
-                    st.session_state["saved_new_well_survey"] = design_survey
-                    store_new_well_trajectory(
-                        summary, detailed, info, inputs, geom, survey, surface,
-                        "Excel upload",
-                    )
-                    st.session_state["recalculate_work"] = False
-                    first_md = float(survey["MD"].min())
-                    if first_md > 0.5:
-                        st.warning(
-                            f"The survey starts at MD {first_md:.2f} m rather than at surface (MD 0). "
-                            "TVD is measured from the first station, the same rule used for offset wells."
-                        )
-                    st.success(f"Uploaded trajectory for {design_well} is now the new well.")
-                    if st.session_state.pop("saved_phase3", False) and "result" in st.session_state:
-                        run_phase3_screening(
-                            st.session_state.get("offset_rate_azi", 25.0),
-                            st.session_state.get("offset_rate_inc", 15.0),
-                            st.session_state.get("new_rate_azi", 25.0),
-                            st.session_state.get("new_rate_inc", 15.0),
-                        )
-            except Exception as exc:
-                st.error(f"Design workbook problem: {exc}")
-
-    def p3_calculate_dogleg_angle(inc1, inc2, azi1, azi2):
-        i1 = radians(inc1)
-        i2 = radians(inc2)
-        da = radians(azi2 - azi1)
-        value = (
-            cos(i1) * cos(i2)
-            + sin(i1) * sin(i2) * cos(da)
-        )
-        value = max(-1.0, min(1.0, value))
-        return degrees(acos(value))
-
-
-    def p3_calculate_bur_from_kop_inc(target_tvd, hd_target, kop, target_inc):
-        I = radians(target_inc)
-        den = (1 - cos(I)) - sin(I) * tan(I)
-        num = hd_target - (target_tvd - kop) * tan(I)
-
-        if abs(den) < 1e-12:
-            raise ValueError("Geometri tidak stabil untuk inclination tersebut.")
-
-        R = num / den
-        if R <= 0:
-            raise ValueError(
-                "Kombinasi KOP, target dan inclination tidak menghasilkan BUR positif."
-            )
-
-        return degrees(1 / R) * 30
-
-
-    def p3_calculate_inc_from_kop_bur(target_tvd, hd_target, kop, bur):
-        R = 30 / radians(bur)
-
-        def f(I):
-            return (
-                R * (1 - cos(I))
-                + (target_tvd - kop - R * sin(I)) * tan(I)
-                - hd_target
-            )
-
-        grid = np.linspace(radians(0.1), radians(89.0), 1000)
-        vals = [f(x) for x in grid]
-
-        for a, b, fa, fb in zip(grid[:-1], grid[1:], vals[:-1], vals[1:]):
-            if fa == 0:
-                return degrees(a)
-            if fa * fb < 0:
-                for _ in range(100):
-                    m = (a + b) / 2
-                    fm = f(m)
-                    if abs(fm) < 1e-10:
-                        break
-                    if fa * fm <= 0:
-                        b = m
-                        fb = fm
-                    else:
-                        a = m
-                        fa = fm
-                return degrees((a + b) / 2)
-
-        raise ValueError(
-            "Tidak ditemukan target inclination yang memenuhi kombinasi KOP + BUR."
+            "Visual screening for trial-and-error design. "
+            "Offset wells are shown together with the current New Well trajectory."
         )
 
+        offset_result = st.session_state["result"]
+        well_color_map = build_well_color_map(offset_result)
 
-    def p3_calculate_kop_from_inc_bur(target_tvd, target_inc, bur):
-        R = 30 / radians(bur)
-        kop = target_tvd - R * sin(radians(target_inc))
-        if kop < 0:
-            raise ValueError(
-                "KOP hasil perhitungan negatif. Kombinasi target, inclination dan BUR tidak valid."
-            )
-        return kop
+        p3_cv1, p3_cv2 = st.columns(2)
 
+        # Local coordinates are centered on the New Well surface so that
+        # the relative position is immediately readable.
+        new_surface_e = float(p3_surface_e)
+        new_surface_n = float(p3_surface_n)
+        new_surface_z = float(p3_rkb)
 
-    def p3_build_trajectory(
-        surface_n, surface_e, rkb_elev,
-        target_n, target_e, target_depth_masl,
-        kop, bur, target_inc,
-        td_mode="Automatic",
-        custom_td=None,
-        station_interval=30.0,
-    ):
-        delta_n = target_n - surface_n
-        delta_e = target_e - surface_e
-        hd_target = sqrt(delta_n**2 + delta_e**2)
-        target_tvd = rkb_elev - target_depth_masl
-        azimuth = degrees(atan2(delta_e, delta_n)) % 360.0
+        with p3_cv1:
+            fig_cp, ax_cp = plt.subplots(figsize=(6.2, 6.2))
 
-        R = 30.0 / radians(bur)
-        I = radians(target_inc)
-
-        build_md = R * I
-        eob = kop + build_md
-        build_tvd = R * sin(I)
-        build_hd = R * (1 - cos(I))
-
-        tangent_tvd = target_tvd - (kop + build_tvd)
-        tangent_length = tangent_tvd / cos(I)
-
-        if tangent_length < -1e-8:
-            raise ValueError(
-                "Target terlalu dangkal untuk kombinasi KOP/BUR/inclination."
-            )
-
-        calculated_hd = build_hd + max(0.0, tangent_length) * sin(I)
-        if abs(calculated_hd - hd_target) > max(0.5, hd_target * 0.005):
-            raise ValueError(
-                f"Trajectory geometry tidak menutup ke target. "
-                f"Calculated HD={calculated_hd:.2f} m, "
-                f"target HD={hd_target:.2f} m."
-            )
-
-        target_md = eob + max(0.0, tangent_length)
-
-        if td_mode == "Automatic":
-            td = math.ceil(target_md / station_interval - 1e-12) * station_interval
-        else:
-            td = float(custom_td)
-            if td < target_md - 1e-8:
-                raise ValueError(
-                    f"Custom TD harus >= Target MD ({target_md:.2f} m)."
+            for well, odf in offset_result.groupby("Well"):
+                ax_cp.plot(
+                    odf["X"] - new_surface_e,
+                    odf["Y"] - new_surface_n,
+                    linewidth=1.6,
+                    label=str(well),
+                    color=well_color_map.get(str(well)),
+                    alpha=0.75,
                 )
 
-        regular = list(np.arange(0, td + station_interval * 0.01, station_interval))
-        key_points = [0.0, kop, eob, target_md, td]
-        mds = sorted(
-            set(
-                round(float(x), 6)
-                for x in regular + key_points
-                if 0 <= x <= td + 1e-8
-            )
-        )
-
-        rows = []
-
-        for md in mds:
-            if md <= kop + 1e-9:
-                tvd = md
-                inc = 0.0
-                n_plus = 0.0
-                e_plus = 0.0
-                parameter = "Vertical"
-
-            elif md <= eob + 1e-9:
-                build_md_local = md - kop
-                theta = build_md_local / R
-                inc = degrees(theta)
-                tvd = kop + R * sin(theta)
-                hd_local = R * (1 - cos(theta))
-                n_plus = hd_local * cos(radians(azimuth))
-                e_plus = hd_local * sin(radians(azimuth))
-                parameter = "Build"
-
-            else:
-                inc = target_inc
-                tangent_md_local = md - eob
-                tvd = (
-                    kop
-                    + build_tvd
-                    + tangent_md_local * cos(I)
-                )
-                hd_local = (
-                    build_hd
-                    + tangent_md_local * sin(I)
-                )
-                n_plus = hd_local * cos(radians(azimuth))
-                e_plus = hd_local * sin(radians(azimuth))
-                parameter = "Tangent"
-
-            northing = surface_n + n_plus
-            easting = surface_e + e_plus
-            z_masl = rkb_elev - tvd
-
-            if rows:
-                prev = rows[-1]
-                delta_md = md - prev["MD"]
-                dls = (
-                    p3_calculate_dogleg_angle(
-                        prev["Inclination"],
-                        inc,
-                        prev["Azimuth"],
-                        azimuth if inc > 0 else 0.0,
-                    ) / delta_md * 30
-                    if delta_md > 0 else 0.0
-                )
-            else:
-                dls = 0.0
-
-            rows.append({
-                "MD": md,
-                "TVD": tvd,
-                "Inclination": inc,
-                "Azimuth": azimuth if md > kop else 0.0,
-                "N+": n_plus,
-                "E+": e_plus,
-                "Northing": northing,
-                "Easting": easting,
-                "Displacement": sqrt(n_plus**2 + e_plus**2),
-                "TVDSS": z_masl,
-                "BUR": dls,
-                "Parameter": parameter,
-            })
-
-        detailed = pd.DataFrame(rows)
-
-        target_rows = detailed.iloc[
-            (detailed["MD"] - target_md).abs().argsort()[:1]
-        ]
-        target_idx = target_rows.index[0]
-
-        detailed.loc[target_idx, "Northing"] = target_n
-        detailed.loc[target_idx, "Easting"] = target_e
-        detailed.loc[target_idx, "N+"] = delta_n
-        detailed.loc[target_idx, "E+"] = delta_e
-        detailed.loc[target_idx, "Displacement"] = hd_target
-        detailed.loc[target_idx, "TVDSS"] = target_depth_masl
-        detailed.loc[target_idx, "TVD"] = target_tvd
-        detailed.loc[target_idx, "Inclination"] = target_inc
-        detailed.loc[target_idx, "Azimuth"] = azimuth
-        detailed.loc[target_idx, "Parameter"] = "Target"
-
-        # Summary key points.
-        eob_n = build_hd * cos(radians(azimuth))
-        eob_e = build_hd * sin(radians(azimuth))
-
-        td_row = detailed.iloc[-1]
-
-        summary = pd.DataFrame([
-            [
-                "RKB", 0.0, 0.0, 0.0, 0.0,
-                0.0, 0.0, surface_n, surface_e,
-                0.0, rkb_elev, 0.0
-            ],
-            [
-                "KOP", kop, kop, 0.0, 0.0,
-                0.0, 0.0, surface_n, surface_e,
-                0.0, rkb_elev - kop, 0.0
-            ],
-            [
-                "EOB", eob, kop + build_tvd, target_inc, azimuth,
-                eob_n, eob_e,
-                surface_n + eob_n,
-                surface_e + eob_e,
-                build_hd,
-                rkb_elev - kop - build_tvd,
-                bur
-            ],
-            [
-                "Target", target_md, target_tvd, target_inc, azimuth,
-                delta_n, delta_e, target_n, target_e,
-                hd_target, target_depth_masl, 0.0
-            ],
-            [
-                "TD", td,
-                float(td_row["TVD"]),
-                target_inc,
-                azimuth,
-                float(td_row["N+"]),
-                float(td_row["E+"]),
-                float(td_row["Northing"]),
-                float(td_row["Easting"]),
-                float(td_row["Displacement"]),
-                float(td_row["TVDSS"]),
-                0.0
-            ],
-        ], columns=[
-            "Parameter", "MD", "TVD", "Inc", "Azimuth",
-            "N+", "E+", "Northing", "Easting",
-            "Displacement", "TVDSS", "BUR"
-        ])
-
-        info = {
-            "hd_target": hd_target,
-            "target_tvd": target_tvd,
-            "target_azimuth": azimuth,
-            "kop": kop,
-            "eob": eob,
-            "target_md": target_md,
-            "td": td,
-            "target_inc": target_inc,
-            "bur": bur,
-            "rkb_elevation": rkb_elev,
-            "target_depth_masl": target_depth_masl,
-        }
-
-        return summary, detailed, info
-
-
-    def p3_excel_bytes(summary, detailed, inputs):
-        bio = io.BytesIO()
-        with pd.ExcelWriter(bio, engine="openpyxl") as writer:
-            pd.DataFrame(
-                inputs.items(), columns=["Input", "Value"]
-            ).to_excel(
-                writer, sheet_name="Design Inputs", index=False
-            )
-            summary.to_excel(
-                writer, sheet_name="Summary", index=False
-            )
-            detailed.to_excel(
-                writer, sheet_name="Detailed Survey", index=False
-            )
-        return bio.getvalue()
-
-
-    if traj_source == "J-Type design":
-        # ----------------------------------------------------------------------
-        # INPUTS — keep terminology aligned with the user's previous tool
-        # ----------------------------------------------------------------------
-
-        st.subheader("1. Surface Point")
-
-        p3_c1, p3_c2, p3_c3, p3_c4 = st.columns(4)
-
-        with p3_c1:
-            p3_surface_n = remembered_number(
-                "Northing (m)", "p3_surface_n", 9203850.00, format="%.2f",
-            )
-
-        with p3_c2:
-            p3_surface_e = remembered_number(
-                "Easting (m)", "p3_surface_e", 376917.00, format="%.2f",
-            )
-
-        with p3_c3:
-            p3_ground = remembered_number(
-                "Ground Level (mASL)", "p3_ground", 1923.00, format="%.2f",
-            )
-
-        with p3_c4:
-            p3_rig = remembered_number(
-                "Rig Elevation (m)", "p3_rig", 0.00, format="%.2f",
-            )
-
-        p3_rkb = p3_ground + p3_rig
-        st.write(f"**RKB Elevation, mASL:** {p3_rkb:,.2f}")
-
-        st.subheader("2. Subsurface Target")
-
-        p3_t1, p3_t2, p3_t3 = st.columns(3)
-
-        with p3_t1:
-            p3_target_n = remembered_number(
-                "Target Northing (m)", "p3_target_n", 9204720.02, format="%.2f",
-            )
-
-        with p3_t2:
-            p3_target_e = remembered_number(
-                "Target Easting (m)", "p3_target_e", 377526.19, format="%.2f",
-            )
-
-        with p3_t3:
-            p3_target_z = remembered_number(
-                "Target Depth (mASL)", "p3_target_z", -801.00, format="%.2f",
-            )
-
-        p3_delta_n = p3_target_n - p3_surface_n
-        p3_delta_e = p3_target_e - p3_surface_e
-        p3_hd = sqrt(p3_delta_n**2 + p3_delta_e**2)
-        p3_target_tvd = p3_rkb - p3_target_z
-        p3_target_azimuth = degrees(
-            atan2(p3_delta_e, p3_delta_n)
-        ) % 360.0
-
-        st.subheader("3. Design Parameters")
-
-        p3_nudge_on, p3_nudge_params = render_enable_nudging()
-
-        st.markdown("**Main design**")
-        p3_method = remembered_radio(
-            "Calculation Method",
-            ["KOP + Inclination", "KOP + BUR", "Inclination + BUR"],
-            "p3_method",
-            "KOP + Inclination",
-        )
-
-        p3_d1, p3_d2, p3_d3 = st.columns(3)
-
-        if p3_method == "KOP + Inclination":
-
-            with p3_d1:
-                p3_kop = remembered_number(
-                    "KOP (m)", "p3_kop_1", 700.0,
-                    min_value=0.0, step=10.0, format="%.2f",
-                )
-
-            with p3_d2:
-                p3_inc = remembered_number(
-                    "Target Inclination (deg)", "p3_inc_1", 30.0,
-                    min_value=0.1, max_value=89.0, step=1.0, format="%.2f",
-                )
-
-            if p3_nudge_on:
-                p3_bur = None
-                with p3_d3:
-                    st.caption("BUR is solved from the nudge to the target when you calculate.")
-            else:
-                try:
-                    p3_bur = p3_calculate_bur_from_kop_inc(
-                        p3_target_tvd, p3_hd, p3_kop, p3_inc
-                    )
-                    with p3_d3:
-                        st.metric("Calculated BUR", f"{p3_bur:.3f} deg/30m")
-                except Exception as exc:
-                    p3_bur = None
-                    st.error(str(exc))
-
-        elif p3_method == "KOP + BUR":
-
-            with p3_d1:
-                p3_kop = remembered_number(
-                    "KOP (m)", "p3_kop_2", 700.0,
-                    min_value=0.0, step=10.0, format="%.2f",
-                )
-
-            with p3_d2:
-                p3_bur = remembered_number(
-                    "BUR (deg/30m)", "p3_bur_2", 2.0,
-                    min_value=0.01, step=0.1, format="%.2f",
-                )
-
-            if p3_nudge_on:
-                p3_inc = None
-                with p3_d3:
-                    st.caption("Target inclination is solved from the nudge when you calculate.")
-            else:
-                try:
-                    p3_inc = p3_calculate_inc_from_kop_bur(
-                        p3_target_tvd, p3_hd, p3_kop, p3_bur
-                    )
-                    with p3_d3:
-                        st.metric(
-                            "Calculated Target Inclination",
-                            f"{p3_inc:.3f} deg"
-                        )
-                except Exception as exc:
-                    p3_inc = None
-                    st.error(str(exc))
-
-        else:
-
-            with p3_d1:
-                p3_inc = remembered_number(
-                    "Target Inclination (deg)", "p3_inc_3", 30.0,
-                    min_value=0.1, max_value=89.0, step=1.0, format="%.2f",
-                )
-
-            with p3_d2:
-                p3_bur = remembered_number(
-                    "BUR (deg/30m)", "p3_bur_3", 2.0,
-                    min_value=0.01, step=0.1, format="%.2f",
-                )
-
-            if p3_nudge_on:
-                p3_kop = None
-                with p3_d3:
-                    st.caption("KOP is solved below the nudge when you calculate.")
-            else:
-                try:
-                    p3_kop = p3_calculate_kop_from_inc_bur(
-                        p3_target_tvd, p3_inc, p3_bur
-                    )
-                    with p3_d3:
-                        st.metric("Calculated KOP", f"{p3_kop:.1f} m")
-                except Exception as exc:
-                    p3_kop = None
-                    st.error(str(exc))
-
-        st.subheader("4. Total Depth (TD) Settings")
-
-        p3_td_mode = remembered_radio(
-            "TD Mode",
-            [
-                "Automatic Standdown Depth (Nearest 30m Multiple after Target Depth)",
-                "Custom Depth",
-            ],
-            "p3_td_mode",
-            "Automatic Standdown Depth (Nearest 30m Multiple after Target Depth)",
-        )
-
-        p3_custom_td = None
-        if p3_td_mode == "Custom Depth":
-            p3_custom_td = remembered_number(
-                "Custom TD (m MD)", "p3_custom_td", 3030.0,
-                min_value=0.0, step=30.0, format="%.2f",
-            )
-
-        calculate_requested = st.button(
-            "Calculate New Well Trajectory",
-            type="primary",
-            width="stretch",
-            key="p3_calculate",
-        ) or bool(st.session_state.get("recalculate_work"))
-        if calculate_requested:
-            try:
-                p3_td_mode_calc = (
-                    "Automatic"
-                    if p3_td_mode.startswith("Automatic")
-                    else "Custom"
-                )
-                geom = make_trajectory_geom(
-                    p3_surface_n, p3_surface_e, p3_rkb,
-                    p3_target_n, p3_target_e, p3_target_z,
-                )
-                if p3_nudge_on:
-                    if p3_method == "KOP + Inclination" and p3_kop is None:
-                        raise ValueError("KOP is required.")
-                    if p3_method == "KOP + BUR" and p3_kop is None:
-                        raise ValueError("KOP is required.")
-                    if p3_method == "KOP + Inclination" and p3_inc is None:
-                        raise ValueError("Target inclination is required.")
-                    if p3_method == "Inclination + BUR" and (p3_inc is None or p3_bur is None):
-                        raise ValueError("Target inclination and BUR are required.")
-                    if p3_method == "KOP + BUR" and p3_bur is None:
-                        raise ValueError("BUR is required.")
-                    planned = plan_nudged_design(
-                        p3_surface_n, p3_surface_e, p3_rkb,
-                        p3_target_n, p3_target_e, p3_target_z,
-                        p3_nudge_params["start_md"],
-                        p3_nudge_params["azimuth"],
-                        p3_nudge_params["inc"],
-                        p3_nudge_params["bur"],
-                        p3_method,
-                        kop=None if p3_kop is None else float(p3_kop),
-                        target_inc=None if p3_inc is None else float(p3_inc),
-                        bur=None if p3_bur is None else float(p3_bur),
-                        td_mode=p3_td_mode_calc,
-                        custom_td=p3_custom_td,
-                    )
-                    p3_summary = planned["summary"]
-                    p3_detailed = planned["detailed"]
-                    p3_info = planned["info"]
-                    nudge_applied = {
-                        "start_md": p3_nudge_params["start_md"],
-                        "azimuth": p3_nudge_params["azimuth"],
-                        "inc": p3_nudge_params["inc"],
-                        "bur": p3_nudge_params["bur"],
-                    }
-                    p3_inputs = {
-                        "Trajectory source": "J-Type design",
-                        "Surface Northing (m)": p3_surface_n,
-                        "Surface Easting (m)": p3_surface_e,
-                        "Ground Level (mASL)": p3_ground,
-                        "Rig Elevation (m)": p3_rig,
-                        "RKB Elevation (mASL)": p3_rkb,
-                        "Target Northing (m)": p3_target_n,
-                        "Target Easting (m)": p3_target_e,
-                        "Target Depth (mASL)": p3_target_z,
-                        "Calculation Method": p3_method,
-                        "KOP (m)": p3_info["kop"],
-                        "BUR (deg/30m)": p3_info["bur"],
-                        "Target Inclination (deg)": p3_info["target_inc"],
-                        "TD Mode": p3_td_mode,
-                        "Custom TD (m)": p3_custom_td if p3_custom_td is not None else "",
-                        "Nudging": (
-                            f"start MD {nudge_applied['start_md']:.2f} m, "
-                            f"azimuth {nudge_applied['azimuth']:.2f} deg, "
-                            f"inclination {nudge_applied['inc']:.2f} deg, "
-                            f"BUR {nudge_applied['bur']:.2f} deg/30m"
-                        ),
-                    }
-                else:
-                    if p3_kop is None or p3_bur is None or p3_inc is None:
-                        raise ValueError("Parameter trajectory belum valid.")
-                    p3_summary, p3_detailed, p3_info = p3_build_trajectory(
-                        p3_surface_n,
-                        p3_surface_e,
-                        p3_rkb,
-                        p3_target_n,
-                        p3_target_e,
-                        p3_target_z,
-                        float(p3_kop),
-                        float(p3_bur),
-                        float(p3_inc),
-                        p3_td_mode_calc,
-                        p3_custom_td,
-                        30.0,
-                    )
-                    nudge_applied = None
-                    p3_inputs = {
-                        "Trajectory source": "J-Type design",
-                        "Surface Northing (m)": p3_surface_n,
-                        "Surface Easting (m)": p3_surface_e,
-                        "Ground Level (mASL)": p3_ground,
-                        "Rig Elevation (m)": p3_rig,
-                        "RKB Elevation (mASL)": p3_rkb,
-                        "Target Northing (m)": p3_target_n,
-                        "Target Easting (m)": p3_target_e,
-                        "Target Depth (mASL)": p3_target_z,
-                        "Calculation Method": p3_method,
-                        "KOP (m)": p3_kop,
-                        "BUR (deg/30m)": p3_bur,
-                        "Target Inclination (deg)": p3_inc,
-                        "TD Mode": p3_td_mode,
-                        "Custom TD (m)": (
-                            p3_custom_td if p3_custom_td is not None else ""
-                        ),
-                    }
-                store_new_well_trajectory(
-                    p3_summary,
-                    p3_detailed,
-                    p3_info,
-                    p3_inputs,
-                    geom,
-                    p3_detailed[["MD", "Inclination", "Azimuth"]],
-                    (
-                        float(p3_detailed.iloc[0]["Easting"]),
-                        float(p3_detailed.iloc[0]["Northing"]),
-                        float(p3_detailed.iloc[0]["TVDSS"]),
-                    ),
-                    "J-Type design",
-                    nudge=nudge_applied,
-                )
-                st.session_state["recalculate_work"] = False
-                if st.session_state.pop("saved_phase3", False) and "result" in st.session_state:
-                    run_phase3_screening(
-                        st.session_state.get("offset_rate_azi", 25.0),
-                        st.session_state.get("offset_rate_inc", 15.0),
-                        st.session_state.get("new_rate_azi", 25.0),
-                        st.session_state.get("new_rate_inc", 15.0),
-                    )
-
-            except Exception as exc:
-                st.session_state["recalculate_work"] = False
-                st.error(f"Trajectory tidak dapat dibuat: {exc}")
-
-    if "p3_summary" in st.session_state and "p3_geom" in st.session_state:
-
-        p3_summary = st.session_state["p3_summary"]
-        p3_detailed = st.session_state["p3_detailed"]
-        p3_info = st.session_state["p3_info"]
-        p3_inputs = st.session_state["p3_inputs"]
-
-        # J-Type plots keep the live target marker until the next calculation.
-        # Uploaded and nudged paths stay on the coordinates saved with that design.
-        use_live_jtype = (
-            st.session_state.get("p3_source") == "J-Type design"
-            and not st.session_state.get("p3_nudge")
-            and st.session_state.get("p3_traj_source") == "J-Type design"
-        )
-        if not use_live_jtype:
-            geom = st.session_state["p3_geom"]
-            p3_surface_n = geom["surface_n"]
-            p3_surface_e = geom["surface_e"]
-            p3_rkb = geom["surface_z"]
-            p3_target_n = geom["target_n"]
-            p3_target_e = geom["target_e"]
-            p3_target_z = geom["target_z"]
-            p3_delta_n = geom["delta_n"]
-            p3_delta_e = geom["delta_e"]
-            p3_hd = geom["hd"]
-            p3_target_tvd = geom["target_tvd"]
-
-        st.header("Trajectory Results Summary")
-
-        p3_target_row = p3_detailed[
-            p3_detailed["Parameter"] == "Target"
-        ]
-
-        if not p3_target_row.empty:
-            tr = p3_target_row.iloc[0]
-        else:
-            nearest = (p3_detailed["TVDSS"] - p3_target_z).abs().idxmin()
-            tr = p3_detailed.loc[nearest]
-        p3_remaining = sqrt(
-            (p3_target_n - tr["Northing"])**2
-            + (p3_target_e - tr["Easting"])**2
-        )
-
-        if (
-            st.session_state.get("p3_source") == "Excel upload"
-            and not st.session_state.get("p3_nudge")
-            and p3_remaining < 0.05
-        ):
-            st.caption(
-                "Uploaded survey is the design trajectory. "
-                "The reference point is the last survey station."
-            )
-        else:
-            st.markdown(
-                f"**Distance to target:** "
-                f"<span style='color:#00c853'>{p3_remaining:.2f} m</span>",
-                unsafe_allow_html=True,
-            )
-
-        p3_excel = p3_excel_bytes(
-            p3_summary, p3_detailed, p3_inputs
-        )
-
-        p3_b1, p3_b2 = st.columns(2)
-
-        with p3_b1:
-            st.download_button(
-                "📥 Download Excel Sheet (Summary)",
-                data=p3_excel,
-                file_name="new_well_trajectory_summary.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="p3_download_summary",
-            )
-
-        with p3_b2:
-            st.download_button(
-                "📥 Download Excel Sheet (Detailed)",
-                data=p3_excel,
-                file_name="new_well_trajectory_detailed.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="p3_download_detailed",
-            )
-
-        p3_display_summary = p3_summary.copy()
-        for col in [
-            "MD", "TVD", "Inc", "Azimuth", "N+", "E+",
-            "Northing", "Easting", "Displacement", "TVDSS", "BUR"
-        ]:
-            p3_display_summary[col] = p3_display_summary[col].map(
-                lambda x: f"{x:,.2f}"
-            )
-
-        st.dataframe(
-            p3_display_summary,
-            width="stretch",
-            hide_index=True,
-        )
-
-        st.header("Trajectory Visualization")
-
-        p3_vcol, p3_acol = st.columns(2)
-
-        # Static image-style Vertical View.
-        with p3_vcol:
-            fig_v, ax_v = plt.subplots(figsize=(6.2, 10.0))
-
-            ax_v.plot(
-                p3_detailed["Displacement"],
-                p3_detailed["TVD"],
-                color="blue",
-                linewidth=2.5,
-                label="New Well",
-            )
-            ax_v.scatter(
-                [p3_hd],
-                [p3_target_tvd],
-                color="red",
-                marker="x",
-                s=95,
-                linewidths=2.2,
-                label="Target",
-                zorder=5,
-            )
-
-            max_disp = max(
-                float(p3_detailed["Displacement"].max()),
-                float(p3_hd),
-                1.0,
-            )
-            max_tvd = max(
-                float(p3_detailed["TVD"].max()),
-                float(p3_target_tvd),
-                1.0,
-            )
-
-            x_step = 250.0
-            y_step = 500.0
-
-            x_max = math.ceil(max_disp / x_step) * x_step
-            y_max = math.ceil(max_tvd / y_step) * y_step
-
-            if x_max <= max_disp + 1e-9:
-                x_max += x_step
-            if y_max <= max_tvd + 1e-9:
-                y_max += y_step
-
-            # Keep a 50 m left-side margin so the vertical section does not sit directly on the Y-axis.
-            ax_v.set_xlim(-50, x_max)
-            ax_v.set_ylim(y_max * 1.04, 0)
-            ax_v.set_xticks(np.arange(0, x_max + 0.1, x_step))
-            ax_v.set_yticks(np.arange(0, y_max + 0.1, y_step))
-
-            ax_v.set_title(
-                "VERTICAL VIEW",
-                fontweight="bold",
-                fontsize=13,
-            )
-            ax_v.set_xlabel("Displacement (m)", fontsize=10)
-            ax_v.set_ylabel("TVD (m)", fontsize=10)
-            ax_v.grid(
-                True,
-                linestyle=":",
-                linewidth=1.0,
-                alpha=0.65,
-            )
-            ax_v.legend(loc="upper right", fontsize=9)
-
-            fig_v.tight_layout()
-            st.pyplot(fig_v, width="stretch")
-            plt.close(fig_v)
-
-        # Static image-style Azimuth View.
-        with p3_acol:
-            fig_a, ax_a = plt.subplots(figsize=(6.2, 6.2))
-
-            ax_a.plot(
+            ax_cp.plot(
                 p3_detailed["E+"],
                 p3_detailed["N+"],
-                color="blue",
-                linewidth=2.5,
-                label="Trajectory",
-            )
-            ax_a.scatter(
-                [p3_delta_e],
-                [p3_delta_n],
-                color="red",
-                marker="x",
-                s=95,
-                linewidths=2.2,
-                label="Target",
+                linewidth=3.0,
+                label="New Well",
                 zorder=5,
             )
-            ax_a.scatter(
-                [0],
-                [0],
-                color="black",
+            ax_cp.scatter(
+                [0], [0],
                 marker="o",
-                s=55,
-                label="Surface (0,0)",
-                zorder=5,
+                s=45,
+                label="New Well Surface",
+                zorder=6,
+            )
+            ax_cp.scatter(
+                [p3_delta_e], [p3_delta_n],
+                marker="x",
+                s=90,
+                linewidths=2.0,
+                label="Target",
+                zorder=7,
             )
 
-            max_xy = max(
-                float(np.max(np.abs(p3_detailed["E+"]))),
-                float(np.max(np.abs(p3_detailed["N+"]))),
-                abs(float(p3_delta_e)),
-                abs(float(p3_delta_n)),
+            all_x = []
+            all_y = []
+            for _, odf in offset_result.groupby("Well"):
+                all_x.extend((odf["X"] - new_surface_e).astype(float).tolist())
+                all_y.extend((odf["Y"] - new_surface_n).astype(float).tolist())
+            all_x.extend(p3_detailed["E+"].astype(float).tolist())
+            all_y.extend(p3_detailed["N+"].astype(float).tolist())
+            all_x.extend([float(p3_delta_e), 0.0])
+            all_y.extend([float(p3_delta_n), 0.0])
+
+            max_local = max(
+                max(abs(v) for v in all_x) if all_x else 1.0,
+                max(abs(v) for v in all_y) if all_y else 1.0,
                 1.0,
             )
-
+            # Use a readable engineering scale, while preserving equal X/Y scale.
             xy_step = 200.0
-            xy_limit = math.ceil(max_xy / xy_step) * xy_step
-
-            if xy_limit <= max_xy + 1e-9:
+            xy_limit = math.ceil(max_local / xy_step) * xy_step
+            if xy_limit <= max_local + 1e-9:
                 xy_limit += xy_step
 
-            ax_a.set_xlim(-xy_limit, xy_limit)
-            ax_a.set_ylim(-xy_limit, xy_limit)
-            ax_a.set_xticks(
-                np.arange(-xy_limit, xy_limit + 0.1, xy_step)
-            )
-            ax_a.set_yticks(
-                np.arange(-xy_limit, xy_limit + 0.1, xy_step)
-            )
+            ax_cp.set_xlim(-xy_limit, xy_limit)
+            ax_cp.set_ylim(-xy_limit, xy_limit)
+            ax_cp.set_xticks(np.arange(-xy_limit, xy_limit + 0.1, xy_step))
+            ax_cp.set_yticks(np.arange(-xy_limit, xy_limit + 0.1, xy_step))
+            ax_cp.set_title("PLAN VIEW — NEW WELL vs OFFSET WELLS", fontweight="bold", fontsize=12)
+            ax_cp.set_xlabel("ΔEasting from New Well Surface (m)", fontsize=9)
+            ax_cp.set_ylabel("ΔNorthing from New Well Surface (m)", fontsize=9)
+            ax_cp.grid(True, linestyle=":", linewidth=1.0, alpha=0.65)
+            ax_cp.set_aspect("equal", adjustable="box")
+            ax_cp.legend(loc="best", fontsize=8)
+            fig_cp.tight_layout()
+            st.pyplot(fig_cp, width="stretch")
+            plt.close(fig_cp)
 
-            ax_a.set_title(
-                "AZIMUTH VIEW",
-                fontweight="bold",
-                fontsize=13,
-            )
-            ax_a.set_xlabel("E+", fontsize=10)
-            ax_a.set_ylabel("N+", fontsize=10)
-            ax_a.grid(
-                True,
-                linestyle=":",
-                linewidth=1.0,
-                alpha=0.65,
-            )
-            ax_a.set_aspect("equal", adjustable="box")
-            ax_a.legend(loc="upper left", fontsize=9)
+        with p3_cv2:
+            # Interactive 3D view using Plotly.
+            # Local coordinates are centered on the New Well surface.
+            fig_c3 = go.Figure()
 
-            fig_a.tight_layout()
-            st.pyplot(fig_a, width="stretch")
-            plt.close(fig_a)
-
-
-        # ------------------------------------------------------------------
-        # Combined trajectory view for trial-and-error screening.
-        # This intentionally shows trajectories only (no uncertainty envelope).
-        # Phase 3 will handle uncertainty / anti-collision calculations.
-        # ------------------------------------------------------------------
-        if "result" in st.session_state:
-            st.header("New Well vs Offset Wells")
-            st.caption(
-                "Visual screening for trial-and-error design. "
-                "Offset wells are shown together with the current New Well trajectory."
-            )
-
-            offset_result = st.session_state["result"]
-            well_color_map = build_well_color_map(offset_result)
-
-            p3_cv1, p3_cv2 = st.columns(2)
-
-            # Local coordinates are centered on the New Well surface so that
-            # the relative position is immediately readable.
-            new_surface_e = float(p3_surface_e)
-            new_surface_n = float(p3_surface_n)
-            new_surface_z = float(p3_rkb)
-
-            with p3_cv1:
-                fig_cp, ax_cp = plt.subplots(figsize=(6.2, 6.2))
-
-                for well, odf in offset_result.groupby("Well"):
-                    ax_cp.plot(
-                        odf["X"] - new_surface_e,
-                        odf["Y"] - new_surface_n,
-                        linewidth=1.6,
-                        label=str(well),
-                        color=well_color_map.get(str(well)),
-                        alpha=0.75,
-                    )
-
-                ax_cp.plot(
-                    p3_detailed["E+"],
-                    p3_detailed["N+"],
-                    linewidth=3.0,
-                    label="New Well",
-                    zorder=5,
-                )
-                ax_cp.scatter(
-                    [0], [0],
-                    marker="o",
-                    s=45,
-                    label="New Well Surface",
-                    zorder=6,
-                )
-                ax_cp.scatter(
-                    [p3_delta_e], [p3_delta_n],
-                    marker="x",
-                    s=90,
-                    linewidths=2.0,
-                    label="Target",
-                    zorder=7,
-                )
-
-                all_x = []
-                all_y = []
-                for _, odf in offset_result.groupby("Well"):
-                    all_x.extend((odf["X"] - new_surface_e).astype(float).tolist())
-                    all_y.extend((odf["Y"] - new_surface_n).astype(float).tolist())
-                all_x.extend(p3_detailed["E+"].astype(float).tolist())
-                all_y.extend(p3_detailed["N+"].astype(float).tolist())
-                all_x.extend([float(p3_delta_e), 0.0])
-                all_y.extend([float(p3_delta_n), 0.0])
-
-                max_local = max(
-                    max(abs(v) for v in all_x) if all_x else 1.0,
-                    max(abs(v) for v in all_y) if all_y else 1.0,
-                    1.0,
-                )
-                # Use a readable engineering scale, while preserving equal X/Y scale.
-                xy_step = 200.0
-                xy_limit = math.ceil(max_local / xy_step) * xy_step
-                if xy_limit <= max_local + 1e-9:
-                    xy_limit += xy_step
-
-                ax_cp.set_xlim(-xy_limit, xy_limit)
-                ax_cp.set_ylim(-xy_limit, xy_limit)
-                ax_cp.set_xticks(np.arange(-xy_limit, xy_limit + 0.1, xy_step))
-                ax_cp.set_yticks(np.arange(-xy_limit, xy_limit + 0.1, xy_step))
-                ax_cp.set_title("PLAN VIEW — NEW WELL vs OFFSET WELLS", fontweight="bold", fontsize=12)
-                ax_cp.set_xlabel("ΔEasting from New Well Surface (m)", fontsize=9)
-                ax_cp.set_ylabel("ΔNorthing from New Well Surface (m)", fontsize=9)
-                ax_cp.grid(True, linestyle=":", linewidth=1.0, alpha=0.65)
-                ax_cp.set_aspect("equal", adjustable="box")
-                ax_cp.legend(loc="best", fontsize=8)
-                fig_cp.tight_layout()
-                st.pyplot(fig_cp, width="stretch")
-                plt.close(fig_cp)
-
-            with p3_cv2:
-                # Interactive 3D view using Plotly.
-                # Local coordinates are centered on the New Well surface.
-                fig_c3 = go.Figure()
-
-                for well, odf in offset_result.groupby("Well"):
-                    fig_c3.add_trace(
-                        go.Scatter3d(
-                            x=(odf["X"] - new_surface_e).astype(float),
-                            y=(odf["Y"] - new_surface_n).astype(float),
-                            z=(odf["Z"] - new_surface_z).astype(float),
-                            mode="lines",
-                            name=str(well),
-                            line=dict(width=4, color=well_color_map.get(str(well))),
-                            hovertemplate=(
-                                f"{well}<br>"
-                                "ΔEasting: %{x:.2f} m<br>"
-                                "ΔNorthing: %{y:.2f} m<br>"
-                                "ΔElevation: %{z:.2f} m<extra></extra>"
-                            ),
-                        )
-                    )
-
+            for well, odf in offset_result.groupby("Well"):
                 fig_c3.add_trace(
                     go.Scatter3d(
-                        x=p3_detailed["E+"].astype(float),
-                        y=p3_detailed["N+"].astype(float),
-                        z=(p3_detailed["TVDSS"] - new_surface_z).astype(float),
+                        x=(odf["X"] - new_surface_e).astype(float),
+                        y=(odf["Y"] - new_surface_n).astype(float),
+                        z=(odf["Z"] - new_surface_z).astype(float),
                         mode="lines",
-                        name="New Well",
-                        line=dict(width=7, color="#ff4b4b"),
+                        name=str(well),
+                        line=dict(width=4, color=well_color_map.get(str(well))),
                         hovertemplate=(
-                            "New Well<br>"
-                            "MD: %{customdata[0]:.2f} m<br>"
-                            "ΔEasting: %{x:.2f} m<br>"
-                            "ΔNorthing: %{y:.2f} m<br>"
-                            "ΔElevation: %{z:.2f} m<extra></extra>"
-                        ),
-                        customdata=p3_detailed[["MD"]].astype(float).to_numpy(),
-                    )
-                )
-
-                fig_c3.add_trace(
-                    go.Scatter3d(
-                        x=[0], y=[0], z=[0],
-                        mode="markers",
-                        name="New Well Surface",
-                        marker=dict(size=5, color="#2ecc71"),
-                        hovertemplate=(
-                            "New Well Surface<br>"
-                            "ΔEasting: 0.00 m<br>"
-                            "ΔNorthing: 0.00 m<br>"
-                            "ΔElevation: 0.00 m<extra></extra>"
-                        ),
-                    )
-                )
-
-                fig_c3.add_trace(
-                    go.Scatter3d(
-                        x=[float(p3_delta_e)],
-                        y=[float(p3_delta_n)],
-                        z=[float(p3_target_z - new_surface_z)],
-                        mode="markers",
-                        name="Target",
-                        marker=dict(size=7, symbol="x", color="#19d3c5"),
-                        hovertemplate=(
-                            "Target<br>"
+                            f"{well}<br>"
                             "ΔEasting: %{x:.2f} m<br>"
                             "ΔNorthing: %{y:.2f} m<br>"
                             "ΔElevation: %{z:.2f} m<extra></extra>"
@@ -2648,64 +2039,108 @@ with st.expander("Phase 2 — New Well Trajectory", expanded=False):
                     )
                 )
 
-                fig_c3.update_layout(
-                    title=dict(
-                        text="3D VIEW — NEW WELL vs OFFSET WELLS",
-                        x=0,
-                        xanchor="left",
-                        y=0.99,
-                        yanchor="top",
-                        font=dict(size=15),
+            fig_c3.add_trace(
+                go.Scatter3d(
+                    x=p3_detailed["E+"].astype(float),
+                    y=p3_detailed["N+"].astype(float),
+                    z=(p3_detailed["TVDSS"] - new_surface_z).astype(float),
+                    mode="lines",
+                    name="New Well",
+                    line=dict(width=7, color="#ff4b4b"),
+                    hovertemplate=(
+                        "New Well<br>"
+                        "MD: %{customdata[0]:.2f} m<br>"
+                        "ΔEasting: %{x:.2f} m<br>"
+                        "ΔNorthing: %{y:.2f} m<br>"
+                        "ΔElevation: %{z:.2f} m<extra></extra>"
                     ),
-                    height=650,
-                    margin=dict(l=0, r=0, t=85, b=0),
-                    legend=dict(
-                        orientation="h",
-                        yanchor="bottom",
-                        y=1.08,
-                        xanchor="left",
-                        x=0.28,
-                        font=dict(size=11),
-                        bgcolor="rgba(0,0,0,0)",
-                        borderwidth=0,
-                        entrywidth=95,
-                        itemsizing="constant",
-                    ),
-                    scene=dict(
-                        xaxis_title="ΔEasting (m)",
-                        yaxis_title="ΔNorthing (m)",
-                        zaxis_title="ΔElevation (m)",
-                        aspectmode="auto",
-                        camera=dict(
-                            eye=dict(x=1.55, y=1.55, z=1.25)
-                        ),
-                    ),
+                    customdata=p3_detailed[["MD"]].astype(float).to_numpy(),
                 )
-                st.plotly_chart(fig_c3, width="stretch", config={"displaylogo": False})
-
-        st.header("Detailed Survey Results")
-
-        p3_display_detail = p3_detailed.copy()
-        for col in [
-            "MD", "TVD", "Inclination", "Azimuth", "N+", "E+",
-            "Northing", "Easting", "Displacement", "TVDSS", "BUR"
-        ]:
-            p3_display_detail[col] = p3_display_detail[col].map(
-                lambda x: f"{x:,.2f}"
             )
 
-        st.dataframe(
-            p3_display_detail,
-            width="stretch",
-            hide_index=True,
+            fig_c3.add_trace(
+                go.Scatter3d(
+                    x=[0], y=[0], z=[0],
+                    mode="markers",
+                    name="New Well Surface",
+                    marker=dict(size=5, color="#2ecc71"),
+                    hovertemplate=(
+                        "New Well Surface<br>"
+                        "ΔEasting: 0.00 m<br>"
+                        "ΔNorthing: 0.00 m<br>"
+                        "ΔElevation: 0.00 m<extra></extra>"
+                    ),
+                )
+            )
+
+            fig_c3.add_trace(
+                go.Scatter3d(
+                    x=[float(p3_delta_e)],
+                    y=[float(p3_delta_n)],
+                    z=[float(p3_target_z - new_surface_z)],
+                    mode="markers",
+                    name="Target",
+                    marker=dict(size=7, symbol="x", color="#19d3c5"),
+                    hovertemplate=(
+                        "Target<br>"
+                        "ΔEasting: %{x:.2f} m<br>"
+                        "ΔNorthing: %{y:.2f} m<br>"
+                        "ΔElevation: %{z:.2f} m<extra></extra>"
+                    ),
+                )
+            )
+
+            fig_c3.update_layout(
+                height=650,
+                margin=dict(l=0, r=0, t=10, b=48),
+                legend=dict(
+                    orientation="h",
+                    yanchor="top",
+                    y=-0.08,
+                    xanchor="left",
+                    x=0,
+                    font=dict(size=11),
+                    bgcolor="rgba(0,0,0,0)",
+                    borderwidth=0,
+                    entrywidth=95,
+                    itemsizing="constant",
+                ),
+                scene=dict(
+                    xaxis_title="ΔEasting (m)",
+                    yaxis_title="ΔNorthing (m)",
+                    zaxis_title="ΔElevation (m)",
+                    aspectmode="auto",
+                    camera=dict(
+                        eye=dict(x=1.55, y=1.55, z=1.25)
+                    ),
+                ),
+            )
+            st.markdown("**3D VIEW — NEW WELL vs OFFSET WELLS**")
+            st.plotly_chart(fig_c3, width="stretch", config={"displaylogo": False})
+
+    st.header("Detailed Survey Results")
+
+    p3_display_detail = p3_detailed.copy()
+    for col in [
+        "MD", "TVD", "Inclination", "Azimuth", "N+", "E+",
+        "Northing", "Easting", "Displacement", "TVDSS", "BUR"
+    ]:
+        p3_display_detail[col] = p3_display_detail[col].map(
+            lambda x: f"{x:,.2f}"
         )
 
-        st.caption(
-            "Phase 3 is a preliminary trajectory design. "
-            "Detailed directional drilling and anti-collision design "
-            "remain subject to final verification by the directional "
-            "drilling contractor."
-        )
+    st.dataframe(
+        p3_display_detail,
+        width="stretch",
+        hide_index=True,
+    )
+
+    st.caption(
+        "Phase 3 is a preliminary trajectory design. "
+        "Detailed directional drilling and anti-collision design "
+        "remain subject to final verification by the directional "
+        "drilling contractor."
+    )
 
 # ======================================================================
 # ======================================================================
@@ -2715,10 +2150,17 @@ with st.expander("Phase 2 — New Well Trajectory", expanded=False):
 if "result" in st.session_state and "p3_detailed" in st.session_state:
     st.divider()
     st.header("Phase 3 — Anti-Collision Analysis")
+    subject_name = st.session_state.get("analysis_subject") or "New Well"
+    offset_names = ", ".join(st.session_state.get("analysis_offsets") or []) or "—"
+    st.caption(
+        f"Subject well: {subject_name}. Offset wells in this run: {offset_names}. "
+        "Wells that were not selected are excluded from the screen and from the PDF."
+    )
     st.write(
-        "Input the positional uncertainty for Offset Wells and New Well, "
+        "Input the positional uncertainty for the offset wells and the subject well, "
         "then run the preliminary anti-collision analysis. The uncertainty "
-        "envelope calculation is performed automatically in the background."
+        "envelope calculation is performed automatically in the background. "
+        "In the plots below, New Well is the selected subject well."
     )
 
     st.subheader("1. Positional Uncertainty Input")
@@ -3177,7 +2619,7 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
                     margin=dict(l=55, r=15, t=55, b=55),
                     xaxis_title="New Well MD (m)",
                     yaxis_title="CtC (m)",
-                    yaxis=dict(range=[0, 100]),
+                    yaxis=dict(range=[0, _plot_ymax(plot_df["Center Distance (m)"], 100)]),
                     hovermode="closest",
                     legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
                 )
@@ -3234,8 +2676,8 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
                 ))
 
                 # Screening reference levels. Each level uses a distinct visual cue.
-                fig_sf.add_hline(y=1.0, line_dash="dash", line_color="#d62728", annotation_text="SF = 1.0", annotation_position="top left")
-                fig_sf.add_hline(y=1.5, line_dash="dash", line_color="#ff7f0e", annotation_text="SF = 1.5", annotation_position="top left")
+                fig_sf.add_hline(y=1.0, line_dash="dash", line_color="#d62728", annotation_text="SF = 1.0", annotation_position="bottom right")
+                fig_sf.add_hline(y=1.5, line_dash="dash", line_color="#ff7f0e", annotation_text="SF = 1.5", annotation_position="top right")
                 fig_sf.add_hline(y=3.0, line_dash="dash", line_color="#2ca02c", annotation_text="SF = 3.0", annotation_position="top left")
                 fig_sf.update_layout(
                     title=dict(text="SEPARATION FACTOR", x=0, xanchor="left"),
@@ -3243,7 +2685,7 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
                     margin=dict(l=55, r=15, t=55, b=55),
                     xaxis_title="New Well MD (m)",
                     yaxis_title="SF",
-                    yaxis=dict(range=[0, 10]),
+                    yaxis=dict(range=[0, _plot_ymax(sf_df["Separation Factor"], 10, focus="min")]),
                     hovermode="closest",
                     legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
                 )
@@ -3326,6 +2768,9 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
                         "rig_elevation": p3_saved_inputs.get("Rig Elevation (m)", "—"),
                         "rkb_elevation": p3_saved_inputs.get("RKB Elevation (mASL)", "—"),
                         "trajectory_source": p3_saved_inputs.get("Trajectory source", ""),
+                        "profile": p3_saved_inputs.get("Profile", ""),
+                        "dor": p3_saved_inputs.get("DOR (deg/30m)", ""),
+                        "final_inc": p3_saved_inputs.get("Final Inclination (deg)", ""),
                         "nudge": p3_saved_inputs.get("Nudging", ""),
                     }
                     # New Well trajectory values used by the report.
