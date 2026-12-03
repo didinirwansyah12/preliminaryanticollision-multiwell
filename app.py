@@ -992,6 +992,7 @@ def clear_analysis_state():
         "offset_options_rendered",
         "offset_search",
         "analysis_signature",
+        "show_well_editor",
         "_edit_bound",
         "staged_header",
         "staged_survey",
@@ -1234,6 +1235,7 @@ def run_phase3_screening(offset_rate_azi, offset_rate_inc, new_rate_azi, new_rat
     st.session_state["uncertainty_result"] = uncertainty_result
     st.session_state["phase3_summary"] = phase3_summary
     st.session_state["phase3_details"] = phase3_details
+    st.session_state["show_well_editor"] = True
 
 
 def publish_selection(wells, subject, offsets):
@@ -1456,7 +1458,6 @@ def render_well_editor(wells):
             wells[edit_name] = updated
             st.session_state["wells"] = wells
             st.session_state["_edit_bound"] = None
-            st.session_state["analysis_signature"] = None
             st.session_state["edit_notice"] = (
                 f"{edit_name} was recalculated and stored as the updated trajectory. "
                 "Run anti-collision again to use it."
@@ -1470,7 +1471,6 @@ def render_well_editor(wells):
             wells[edit_name] = multiwell.restore_original(record)
             st.session_state["wells"] = wells
             st.session_state["_edit_bound"] = None
-            st.session_state["analysis_signature"] = None
             st.session_state["edit_notice"] = f"{edit_name} was restored to the uploaded version."
             clear_downstream_results()
             st.rerun()
@@ -1635,7 +1635,7 @@ if st.session_state.get("staged_header") is not None:
             for key in (
                 "analysis_subject", "analysis_offsets", "offset_default_for",
                 "offset_visible_selection", "offset_options_rendered", "offset_search",
-                "analysis_signature", "_edit_bound", "result",
+                "analysis_signature", "show_well_editor", "_edit_bound", "result",
                 "p3_summary", "p3_detailed", "p3_info", "p3_inputs", "p3_geom",
             ):
                 st.session_state.pop(key, None)
@@ -1737,6 +1737,7 @@ if wells:
     if st.session_state.get("analysis_signature") != signature:
         if not restored_phase3:
             clear_downstream_results()
+            st.session_state["show_well_editor"] = False
         st.session_state["analysis_signature"] = signature
     publish_selection(wells, subject, offsets)
     if st.session_state.pop("saved_phase3", False) and offsets:
@@ -1750,7 +1751,10 @@ if wells:
         except Exception as exc:
             st.error(f"Saved anti-collision could not be rerun: {exc}")
 
-    render_well_editor(wells)
+    if st.session_state.get("show_well_editor"):
+        render_well_editor(wells)
+    else:
+        st.info("Edit a well becomes available after you run anti-collision.")
     st.header(f"Subject well — {subject}")
     st.caption(
         "The plots below keep the existing New Well styling. "
@@ -2284,6 +2288,7 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
             run_phase3_screening(
                 offset_rate_azi, offset_rate_inc, new_rate_azi, new_rate_inc
             )
+            st.rerun()
         except Exception as exc:
             st.error(f"Anti-collision analysis tidak dapat dijalankan: {exc}")
 
