@@ -21,8 +21,9 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
     SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak,
-    Image as RLImage, KeepTogether
+    Image as RLImage, KeepTogether, Flowable,
 )
+from reportlab.lib.utils import ImageReader
 import trajectory
 importlib.reload(trajectory)
 from trajectory import (
@@ -164,19 +165,308 @@ def _pdf_table(data, widths=None, header=True, font_size=7.5, status_col=None, t
     return tbl
 
 
-def _figure_to_rl(fig, width_mm=175):
+def _figure_png(fig, dpi=160):
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=180, bbox_inches="tight", facecolor="white")
+    fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight", facecolor="white")
     plt.close(fig)
-    buf.seek(0)
-    img = RLImage(buf)
+    return buf.getvalue()
+
+
+def _figure_to_rl(fig, width_mm=175):
+    png = _figure_png(fig, dpi=180)
+    img = RLImage(io.BytesIO(png))
     img.drawWidth = width_mm * mm
-    # Preserve aspect ratio.
     from PIL import Image as PILImage
-    with PILImage.open(buf) as im:
+    with PILImage.open(io.BytesIO(png)) as im:
         w, h = im.size
     img.drawHeight = img.drawWidth * h / w
     return img
+
+
+class _FillRemainingImage(Flowable):
+    """Scale a chart to the space left on the page, or move it onto the next page.
+
+    When the chart consumes the remaining height, the following flowable starts
+    on the next page, which is the page break after the vertical view.
+    """
+
+    def __init__(self, png_bytes, max_width, min_height):
+        super().__init__()
+        self.png_bytes = png_bytes
+        self.max_width = max_width
+        self.min_height = min_height
+        self._image = None
+        self._w = 0
+        self._h = 0
+
+    def _reader(self):
+        if self._image is None:
+            self._image = ImageReader(io.BytesIO(self.png_bytes))
+        return self._image
+
+    def wrap(self, availWidth, availHeight):
+        if availHeight < self.min_height:
+            return availWidth, availHeight + 1
+        img_w, img_h = self._reader().getSize()
+        aspect = float(img_h) / float(img_w) if img_w else 1.0
+        width = min(availWidth, self.max_width)
+        height = width * aspect
+        if height > availHeight:
+            height = availHeight
+            width = height / aspect if aspect else width
+        self._img_w = width
+        self._img_h = height
+        # Occupy the whole remainder so the survey summary starts on the next page.
+        self.width = width
+        self.height = availHeight
+        return self.width, self.height
+
+    def draw(self):
+        # The flowable box is taller than the picture when the picture is width-limited.
+        # Draw from the top of that box; ReportLab's origin is the bottom-left corner.
+        self.canv.drawImage(
+            self._reader(),
+            0,
+            max(0, self.height - self._img_h),
+            width=self._img_w,
+            height=min(self._img_h, self.height),
+            preserveAspectRatio=True,
+            mask="auto",
+        )
+
+
+def _finite_number(*values):
+    for value in values:
+        if value is None or value == "" or value == "—":
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(number):
+            return number
+    return None
+
+
+def parse_design_target(design_target):
+    """Normalize an optional subsurface target for the vertical view.
+
+    Headless callers pass ``design_target`` to ``generate_pdf_report``.
+    A mapping uses ``easting``, ``northing`` and ``tvdss`` (``elevation`` is
+    accepted for the depth). A sequence is ``(easting, northing, tvdss)``.
+    Missing or incomplete input returns None and the last survey station is used.
+    """
+    if design_target is None:
+        return None
+    if isinstance(design_target, (list, tuple)):
+        if len(design_target) < 3:
+            return None
+        easting, northing, tvdss = (_finite_number(v) for v in design_target[:3])
+    elif isinstance(design_target, dict):
+        easting = _finite_number(
+            design_target.get("easting"), design_target.get("Easting"),
+            design_target.get("target_e"), design_target.get("x"), design_target.get("X"),
+        )
+        northing = _finite_number(
+            design_target.get("northing"), design_target.get("Northing"),
+            design_target.get("target_n"), design_target.get("y"), design_target.get("Y"),
+        )
+        tvdss = _finite_number(
+            design_target.get("tvdss"), design_target.get("TVDSS"),
+            design_target.get("elevation"), design_target.get("target_z"),
+            design_target.get("target_depth"), design_target.get("z"), design_target.get("Z"),
+        )
+    else:
+        return None
+    if easting is None or northing is None or tvdss is None:
+        return None
+    return {"easting": easting, "northing": northing, "tvdss": tvdss}
+
+
+def _known_design_target(inputs, geom=None):
+    """Target already stored with a planned well, if the three coordinates exist."""
+    inputs = inputs or {}
+    geom = geom or {}
+    return parse_design_target({
+        "easting": _finite_number(inputs.get("Target Easting (m)"), geom.get("target_e")),
+        "northing": _finite_number(inputs.get("Target Northing (m)"), geom.get("target_n")),
+        "tvdss": _finite_number(inputs.get("Target Depth (mASL)"), geom.get("target_z")),
+    })
+
+
+def _min_curve_step(inc1, azi1, inc_s, azi_s, length):
+    """North, east and TVD change over ``length`` m of a minimum-curvature step."""
+    if length <= 1e-9:
+        return 0.0, 0.0, 0.0
+    beta = math.radians(_dogleg_deg(inc1, azi1, inc_s, azi_s))
+    rf = 1.0 if beta < 1e-12 else (2.0 / beta) * math.tan(beta / 2.0)
+    i1, a1 = math.radians(inc1), math.radians(azi1)
+    i_s, a_s = math.radians(inc_s), math.radians(azi_s)
+    d_north = (length / 2.0) * (math.sin(i1) * math.cos(a1) + math.sin(i_s) * math.cos(a_s)) * rf
+    d_east = (length / 2.0) * (math.sin(i1) * math.sin(a1) + math.sin(i_s) * math.sin(a_s)) * rf
+    d_tvd = (length / 2.0) * (math.cos(i1) + math.cos(i_s)) * rf
+    return d_north, d_east, d_tvd
+
+
+def _station_point(row, surface_n, surface_e):
+    """One stored survey station, without interpolating away from a snapped target."""
+    northing = float(row["Northing"])
+    easting = float(row["Easting"])
+    bur = 0.0
+    for col in ("BUR", "DLS"):
+        if col in row.index:
+            value = pd.to_numeric(row[col], errors="coerce")
+            if pd.notna(value):
+                bur = float(value)
+                break
+    return {
+        "name": "Target",
+        "md": float(row["MD"]),
+        "inc": float(row["Inclination"]),
+        "azimuth": float(row["Azimuth"]),
+        "tvd": float(row["TVD"]),
+        "northing": northing,
+        "easting": easting,
+        "displacement": math.hypot(northing - surface_n, easting - surface_e),
+        "tvdss": float(row["TVDSS"]),
+        "bur": float(bur),
+        "nudge_bur": None,
+        "main_bur": None,
+        "nudge_inc": None,
+        "final_inc": None,
+    }
+
+
+def _point_on_segment(row1, row2, fraction, surface_n, surface_e):
+    """Survey values at a fraction of one minimum-curvature segment."""
+    fraction = min(1.0, max(0.0, float(fraction)))
+    if fraction <= 1e-8:
+        return _station_point(row1, surface_n, surface_e)
+    if fraction >= 1.0 - 1e-8:
+        return _station_point(row2, surface_n, surface_e)
+    md1 = float(row1["MD"])
+    md2 = float(row2["MD"])
+    length = (md2 - md1) * fraction
+    inc1 = float(row1["Inclination"])
+    azi1 = float(row1["Azimuth"])
+    inc2 = float(row2["Inclination"])
+    azi2 = float(row2["Azimuth"])
+    inc_s, azi_s = trajectory._attitude_along_arc(inc1, azi1, inc2, azi2, fraction)
+    d_n, d_e, d_tvd = _min_curve_step(inc1, azi1, inc_s, azi_s, length)
+    northing = float(row1["Northing"]) + d_n
+    easting = float(row1["Easting"]) + d_e
+    tvd = float(row1["TVD"]) + d_tvd
+    tvdss = float(row1["TVDSS"]) - d_tvd
+    span = md2 - md1
+    bur = _dogleg_deg(inc1, azi1, inc2, azi2) / span * 30.0 if span > 1e-9 else 0.0
+    return {
+        "name": "Target",
+        "md": md1 + length,
+        "inc": float(inc_s),
+        "azimuth": float(azi_s),
+        "tvd": tvd,
+        "northing": northing,
+        "easting": easting,
+        "displacement": math.hypot(northing - surface_n, easting - surface_e),
+        "tvdss": tvdss,
+        "bur": float(bur),
+        "nudge_bur": None,
+        "main_bur": None,
+        "nudge_inc": None,
+        "final_inc": None,
+    }
+
+
+def _distance_to_target(point, design_target):
+    return math.sqrt(
+        (point["easting"] - design_target["easting"]) ** 2
+        + (point["northing"] - design_target["northing"]) ** 2
+        + (point["tvdss"] - design_target["tvdss"]) ** 2
+    )
+
+
+def nearest_survey_point(detailed, design_target):
+    """Point on the survey closest to a design target, interpolated by minimum curvature.
+
+    ``design_target`` is the mapping returned by ``parse_design_target``.
+    The search samples each segment and then refines the closest one.
+    """
+    target = parse_design_target(design_target)
+    if target is None or detailed is None or len(detailed) == 0:
+        return None
+    df = detailed.sort_values("MD").reset_index(drop=True)
+    required = ["MD", "Inclination", "Azimuth", "TVD", "TVDSS", "Northing", "Easting"]
+    if any(col not in df.columns for col in required):
+        return None
+    surface_n = float(df["Northing"].iloc[0])
+    surface_e = float(df["Easting"].iloc[0])
+    if len(df) == 1:
+        only = _point_on_segment(df.iloc[0], df.iloc[0], 0.0, surface_n, surface_e)
+        return only
+
+    best = None
+    best_dist = None
+    best_where = None
+    samples = (0.0, 0.25, 0.5, 0.75, 1.0)
+    for i in range(len(df) - 1):
+        row1 = df.iloc[i]
+        row2 = df.iloc[i + 1]
+        if float(row2["MD"]) - float(row1["MD"]) <= 1e-9:
+            continue
+        for fraction in samples:
+            point = _point_on_segment(row1, row2, fraction, surface_n, surface_e)
+            dist = _distance_to_target(point, target)
+            if best_dist is None or dist < best_dist:
+                best = point
+                best_dist = dist
+                best_where = (i, fraction)
+
+    if best_where is None:
+        return best
+    index, fraction = best_where
+    row1 = df.iloc[index]
+    row2 = df.iloc[index + 1]
+    window = 0.25
+    lo = max(0.0, fraction - window)
+    hi = min(1.0, fraction + window)
+    golden = (math.sqrt(5.0) - 1.0) / 2.0
+
+    def dist_at(frac):
+        return _distance_to_target(
+            _point_on_segment(row1, row2, frac, surface_n, surface_e), target,
+        )
+
+    left, right = lo, hi
+    for _ in range(22):
+        span = right - left
+        if span < 1e-5:
+            break
+        c = right - golden * span
+        d = left + golden * span
+        if dist_at(c) < dist_at(d):
+            right = d
+        else:
+            left = c
+    return _point_on_segment(row1, row2, (left + right) / 2.0, surface_n, surface_e)
+
+
+def _markers_with_target(markers, target_point):
+    """Insert the interpolated target immediately before TD when it is not TD."""
+    if target_point is None:
+        return markers
+    td_md = next((marker["md"] for marker in markers if marker["name"] == "TD"), None)
+    if td_md is not None and abs(float(target_point["md"]) - float(td_md)) <= 0.5:
+        return markers
+    rows = []
+    placed = False
+    for marker in markers:
+        if marker["name"] == "TD" and not placed:
+            rows.append(target_point)
+            placed = True
+        rows.append(marker)
+    if not placed:
+        rows.append(target_point)
+    return rows
 
 
 def _new_well_legend(subject_name):
@@ -349,23 +639,33 @@ def _trajectory_key_points(detailed, design_info=None):
     return records
 
 
-def _marker_callout(marker):
-    """Vertical-view label. Depth is MD; End of Nudge and EOB keep inc and BUR."""
-    md_txt = f"{_fmt(marker['md'])} m MD"
-    name = marker["name"]
-    if name not in ("End of Nudge", "EOB"):
-        return f"{name} @ {md_txt}"
+def _callout_inc_bur(marker):
+    """End of Nudge uses the nudge inc/BUR. EOB uses the final inc and main BUR."""
     inc = marker["inc"]
     bur = marker["bur"]
-    if name == "End of Nudge" and marker.get("nudge_inc") not in (None, ""):
+    if marker["name"] == "End of Nudge" and marker.get("nudge_inc") not in (None, ""):
         inc = marker["nudge_inc"]
-    if name == "End of Nudge" and marker.get("nudge_bur") not in (None, ""):
+    if marker["name"] == "End of Nudge" and marker.get("nudge_bur") not in (None, ""):
         bur = marker["nudge_bur"]
-    if name == "EOB" and marker.get("final_inc") not in (None, ""):
+    if marker["name"] == "EOB" and marker.get("final_inc") not in (None, ""):
         inc = marker["final_inc"]
-    if name == "EOB" and marker.get("main_bur") not in (None, ""):
+    if marker["name"] == "EOB" and marker.get("main_bur") not in (None, ""):
         bur = marker["main_bur"]
-    return f"{name} @ {md_txt}, Inc {_fmt(inc, 1)}°, BUR {_fmt(bur, 2)}°/30m"
+    return inc, bur
+
+
+def _marker_callout(marker):
+    """Name on the first line, then MD, inc, azimuth and BUR on the lines below.
+
+    Azimuth is the station azimuth. The same three-line layout is used for
+    every callout so a long single line does not run out of the left margin.
+    """
+    inc, bur = _callout_inc_bur(marker)
+    return (
+        f"{marker['name']}\n"
+        f"MD {_fmt(marker['md'])} m, Inc {_fmt(inc, 1)}°\n"
+        f"Azi {_fmt(marker['azimuth'])}°, BUR {_fmt(bur, 2)}°/30m"
+    )
 
 
 def _pad_bbox(box, px, py):
@@ -381,9 +681,15 @@ def _bbox_overlap(a, b):
 
 
 def _place_vertical_callouts(fig, ax, markers):
-    """Keep callouts off the axis tick labels and off each other."""
+    """Place every callout to the left of its point, clear of ticks and other labels.
+
+    Returns True when a label still crosses the left edge of the axes, so the
+    caller can widen that margin and try again.
+    """
     if not markers:
-        return
+        return False
+    for text in list(ax.texts):
+        text.remove()
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
     axes_box = ax.get_window_extent(renderer)
@@ -395,29 +701,23 @@ def _place_vertical_callouts(fig, ax, markers):
     if legend is not None:
         blocked.append(_pad_bbox(legend.get_window_extent(renderer), 6, 6))
 
-    x0, x1 = ax.get_xlim()
-    span = max(abs(x1 - x0), 1.0)
-    lifts = (18, -22, 42, -46, 66, -70, 90, -94)
-    right_shifts = (34, 62, 92, 122)
-    left_shifts = (-40, -70, -100)
+    gaps = (14, 28, 46, 68, 92)
+    lifts = (0, 28, -32, 58, -62, 88, -92, 118, -122)
+    clipped = False
 
     for marker in sorted(markers, key=lambda item: (item["tvd"], item["displacement"])):
         text = _marker_callout(marker)
-        near_axis = float(marker["displacement"]) < span * 0.30
-        candidates = [(dx, dy) for dx in right_shifts for dy in lifts]
-        if not near_axis:
-            candidates.extend((dx, dy) for dx in left_shifts for dy in lifts)
         chosen = None
         chosen_box = None
         chosen_score = None
-        for dx, dy in candidates:
+        for gap, dy in ((gap, dy) for gap in gaps for dy in lifts):
             ann = ax.annotate(
                 text,
                 xy=(marker["displacement"], marker["tvd"]),
-                xytext=(dx, dy),
+                xytext=(-gap, dy),
                 textcoords="offset points",
                 fontsize=7,
-                ha="left" if dx >= 0 else "right",
+                ha="right",
                 va="center",
                 arrowprops=dict(arrowstyle="-", color="#444444", lw=0.6),
                 bbox=dict(boxstyle="round,pad=0.18", fc="white", ec="#777777", alpha=0.94),
@@ -428,22 +728,20 @@ def _place_vertical_callouts(fig, ax, markers):
             box = ann.get_window_extent(renderer)
             score = 0.0
             for other in blocked:
-                score += _bbox_overlap(box, other) * 5.0
-            if box.x0 < axes_box.x0 + 12:
-                score += 9000.0 + (axes_box.x0 + 12 - box.x0) * 40.0
-            if box.x1 > axes_box.x1 - 6:
-                score += 5000.0 + (box.x1 - (axes_box.x1 - 6)) * 12.0
-            if box.y0 < axes_box.y0 + 4 or box.y1 > axes_box.y1 - 4:
-                score += 3500.0
-            # A callout in the left part of the plot must clear the tick row, not only the tick text.
-            if box.x0 < axes_box.x0 + axes_box.width * 0.42:
-                center_y = 0.5 * (box.y0 + box.y1)
-                for other in blocked:
-                    if other.x1 > axes_box.x0 + 2:
-                        continue
-                    tick_y = 0.5 * (other.y0 + other.y1)
-                    if abs(center_y - tick_y) < 14:
-                        score += 900.0
+                score += _bbox_overlap(box, other) * 8.0
+            if box.x0 < axes_box.x0 + 4:
+                score += 12000.0 + (axes_box.x0 + 4 - box.x0) * 50.0
+            if box.x1 > axes_box.x1 - 4:
+                score += 4000.0
+            if box.y0 < axes_box.y0 + 3 or box.y1 > axes_box.y1 - 3:
+                score += 4000.0
+            center_y = 0.5 * (box.y0 + box.y1)
+            for other in blocked:
+                if other.x1 > axes_box.x0 + 2:
+                    continue
+                tick_y = 0.5 * (other.y0 + other.y1)
+                if abs(center_y - tick_y) < 12 and box.x0 < axes_box.x0 + axes_box.width * 0.45:
+                    score += 700.0
             if chosen is None or score < chosen_score:
                 if chosen is not None:
                     chosen.remove()
@@ -455,33 +753,45 @@ def _place_vertical_callouts(fig, ax, markers):
             if score == 0.0:
                 break
         if chosen is not None and chosen_box is not None:
-            blocked.append(_pad_bbox(chosen_box, 5, 5))
+            blocked.append(_pad_bbox(chosen_box, 6, 6))
+            if chosen_score and chosen_score >= 12000.0:
+                clipped = True
+    return clipped
 
 
-def _plot_new_well(p3_detailed, markers=None):
-    fig, ax = plt.subplots(figsize=(7.2, 8.0))
+def _plot_new_well(p3_detailed, markers=None, subject_name="", target_point=None):
+    fig, ax = plt.subplots(figsize=(7.4, 10.4))
     ax.plot(p3_detailed["Displacement"], p3_detailed["TVD"], linewidth=2.5, color="#ff4b4b", label="New Well")
-    target_tvd = float(p3_detailed["TVD"].iloc[-1])
-    target_disp = float(p3_detailed["Displacement"].iloc[-1])
-    ax.scatter([target_disp], [target_tvd], marker="x", s=90, linewidths=2, color="#19d3c5", label="Target")
-    chart_markers = [m for m in (markers or []) if m["name"] not in ("Surface", "TD")]
+    if target_point is not None:
+        target_tvd = float(target_point["tvd"])
+        target_disp = float(target_point["displacement"])
+    else:
+        target_tvd = float(p3_detailed["TVD"].iloc[-1])
+        target_disp = float(p3_detailed["Displacement"].iloc[-1])
+    ax.scatter([target_disp], [target_tvd], marker="x", s=90, linewidths=2, color="#19d3c5", label="Target", zorder=6)
+    chart_markers = [m for m in (markers or []) if m["name"] not in ("Surface", "TD", "Target")]
     for marker in chart_markers:
         ax.scatter([marker["displacement"]], [marker["tvd"]], s=36, color="#222222", zorder=6)
     max_tvd = max(float(p3_detailed["TVD"].max()), target_tvd, 1.0)
     max_disp = max(float(p3_detailed["Displacement"].max()), target_disp, 1.0)
-    # Add a small margin so the full trajectory is never clipped by the axes.
-    y_top = max_tvd * 1.04
-    x_right = max_disp * 1.12
-    # Keep a small left-side margin so the vertical section does not sit directly on the Y-axis.
-    ax.set_xlim(-50, x_right)
-    ax.set_ylim(y_top, 0)
-    ax.set_title("VERTICAL VIEW", fontweight="bold")
+    y_top = max_tvd * 1.06
+    x_right = max(max_disp * 1.08, 1.0)
+    # Labels sit to the left of the well, so the negative-displacement margin has to hold them.
+    left = max(180.0, max_disp * 0.55)
+    title_name = str(subject_name or "").strip()
+    ax.set_title(f"Vertical View of {title_name}" if title_name else "Vertical View", fontweight="bold")
     ax.set_xlabel("Displacement (m)")
     ax.set_ylabel("TVD (m)")
     ax.grid(True, linestyle=":", alpha=0.65)
     ax.legend(loc="upper right")
-    fig.tight_layout()
-    _place_vertical_callouts(fig, ax, chart_markers)
+    for _ in range(5):
+        ax.set_xlim(-left, x_right)
+        ax.set_ylim(y_top, 0)
+        fig.tight_layout()
+        clipped = _place_vertical_callouts(fig, ax, chart_markers)
+        if not clipped:
+            break
+        left *= 1.45
     return fig
 
 
@@ -1021,8 +1331,19 @@ def _normalize_screening_status(status):
     return text
 
 
-def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3_summary, phase3_details, include_survey_attachment=True):
-    """Build a formal preliminary anti-collision PDF report."""
+def generate_pdf_report(
+    project, result, p3_detailed, uncertainty_result, phase3_summary, phase3_details,
+    include_survey_attachment=True, design_target=None,
+):
+    """Build a formal preliminary anti-collision PDF report.
+
+    ``design_target`` is optional. Pass a mapping with ``easting``, ``northing``
+    and ``tvdss`` (metres; ``elevation`` is accepted for ``tvdss``), or a
+    sequence ``(easting, northing, tvdss)``. The same mapping may be stored on
+    ``project["design_target"]``. When it is set, the vertical-view target is
+    the minimum-curvature point on the subject survey closest to that location.
+    When it is omitted, the target marker stays on the last survey station.
+    """
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer, pagesize=A4,
@@ -1124,8 +1445,20 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
     # 2. New Well Trajectory
     story.append(PageBreak())
     story.append(Paragraph("2. New Well Trajectory", styles["H1x"]))
+    design_target = parse_design_target(
+        design_target if design_target is not None else project.get("design_target")
+    )
+    target_point = nearest_survey_point(p3_detailed, design_target) if design_target else None
     if not p3_detailed.empty:
         last = p3_detailed.iloc[-1]
+        if design_target is not None:
+            target_northing = design_target["northing"]
+            target_easting = design_target["easting"]
+            target_tvdss = design_target["tvdss"]
+        else:
+            target_northing = project.get("target_n", "—")
+            target_easting = project.get("target_e", "—")
+            target_tvdss = project.get("target_depth", "—")
         traj = [
             ["Parameter", "Value"],
             ["Surface Northing", f"{_fmt(p3_detailed['Northing'].iloc[0])} m"],
@@ -1133,9 +1466,9 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
             ["Ground Level", f"{_fmt(project.get('ground_level', '—'))} mASL"],
             ["Rig Elevation", f"{_fmt(project.get('rig_elevation', '—'))} m"],
             ["RKB Elevation", f"{_fmt(project.get('rkb_elevation', '—'))} mASL"],
-            ["Target Northing", f"{_fmt(project.get('target_n', '—'))} m"],
-            ["Target Easting", f"{_fmt(project.get('target_e', '—'))} m"],
-            ["Target Depth / TVDSS", f"{_fmt(project.get('target_depth', '—'))} mASL"],
+            ["Target Northing", f"{_fmt(target_northing)} m"],
+            ["Target Easting", f"{_fmt(target_easting)} m"],
+            ["Target Depth / TVDSS", f"{_fmt(target_tvdss)} mASL"],
             ["Final MD", f"{_fmt(last['MD'])} m"],
             ["Final TVD", f"{_fmt(last['TVD'])} m"],
             ["Total Displacement", f"{_fmt(last['Displacement'])} m"],
@@ -1150,10 +1483,16 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
         if project.get("nudge"):
             traj.append(["Nudging", str(project["nudge"])])
         story.append(_pdf_table(traj, widths=[65*mm, 85*mm], font_size=8))
-        story.append(Spacer(1, 5*mm))
-        markers = _trajectory_key_points(p3_detailed, project.get("design_markers"))
-        story.append(_figure_to_rl(_plot_new_well(p3_detailed, markers), width_mm=115))
         story.append(Spacer(1, 4*mm))
+        markers = _markers_with_target(
+            _trajectory_key_points(p3_detailed, project.get("design_markers")),
+            target_point,
+        )
+        chart = _plot_new_well(
+            p3_detailed, markers, subject_name=new_well_name, target_point=target_point,
+        )
+        # The chart uses the rest of this page, so the summary starts on the next one.
+        story.append(_FillRemainingImage(_figure_png(chart), max_width=178*mm, min_height=115*mm))
         story.append(Paragraph("Well Survey Summary", styles["H2x"]))
         summary_header = ["Point", "MD", "Inc", "Azimuth", "TVD", "Northing", "Easting", "Displacement", "BUR"]
         summary_rows = [summary_header]
@@ -3335,6 +3674,52 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
                 True,
             )
 
+            known_target = _known_design_target(
+                st.session_state.get("p3_inputs") or {},
+                st.session_state.get("p3_geom") or {},
+            )
+            target_token = ""
+            if known_target is not None:
+                target_token = (
+                    f"{known_target['easting']:.3f}|{known_target['northing']:.3f}|{known_target['tvdss']:.3f}"
+                )
+            if st.session_state.get("_report_target_token") != target_token:
+                st.session_state["_report_target_token"] = target_token
+                st.session_state["report_use_design_target"] = known_target is not None
+                if known_target is not None:
+                    st.session_state["report_design_target_e"] = float(known_target["easting"])
+                    st.session_state["report_design_target_n"] = float(known_target["northing"])
+                    st.session_state["report_design_target_z"] = float(known_target["tvdss"])
+            use_design_target = st.checkbox(
+                "Use design subsurface target",
+                key="report_use_design_target",
+                help="The vertical view marks the survey point closest to this Easting, Northing and TVDSS. Turn this off to mark the last station.",
+            )
+            report_design_target = None
+            if use_design_target:
+                if "report_design_target_e" not in st.session_state:
+                    st.session_state["report_design_target_e"] = float(known_target["easting"]) if known_target else 0.0
+                    st.session_state["report_design_target_n"] = float(known_target["northing"]) if known_target else 0.0
+                    st.session_state["report_design_target_z"] = float(known_target["tvdss"]) if known_target else 0.0
+                dt1, dt2, dt3 = st.columns(3)
+                with dt1:
+                    design_target_e = st.number_input(
+                        "Design Target Easting (m)", key="report_design_target_e", format="%.2f", step=1.0,
+                    )
+                with dt2:
+                    design_target_n = st.number_input(
+                        "Design Target Northing (m)", key="report_design_target_n", format="%.2f", step=1.0,
+                    )
+                with dt3:
+                    design_target_z = st.number_input(
+                        "Design Target TVDSS (mASL)", key="report_design_target_z", format="%.2f", step=1.0,
+                    )
+                report_design_target = {
+                    "easting": float(design_target_e),
+                    "northing": float(design_target_n),
+                    "tvdss": float(design_target_z),
+                }
+
             if st.button("Generate Preliminary Anti-Collision PDF Report", type="primary", width="stretch", key="generate_pdf_report"):
                 try:
                     # Pull the actual Phase 2 design inputs saved when the trajectory was calculated.
@@ -3369,6 +3754,11 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
                             "target_e": p3_saved_inputs.get("Target Easting (m)", float(p3_detailed["Easting"].iloc[-1])),
                             "target_depth": p3_saved_inputs.get("Target Depth (mASL)", float(p3_detailed["TVDSS"].iloc[-1])),
                         })
+                    if report_design_target is not None:
+                        report_project["design_target"] = report_design_target
+                        report_project["target_e"] = report_design_target["easting"]
+                        report_project["target_n"] = report_design_target["northing"]
+                        report_project["target_depth"] = report_design_target["tvdss"]
                     pdf_bytes = generate_pdf_report(
                         report_project,
                         st.session_state["result"],
@@ -3377,6 +3767,7 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
                         phase3_summary,
                         phase3_details,
                         include_survey_attachment=include_survey_attachment,
+                        design_target=report_design_target,
                     )
                     st.session_state["pdf_report_bytes"] = pdf_bytes
                     st.success("PDF report berhasil dibuat.")
