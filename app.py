@@ -10,6 +10,7 @@ import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 import matplotlib.pyplot as plt
+from matplotlib.transforms import Bbox
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
 from datetime import datetime
 
@@ -348,46 +349,129 @@ def _trajectory_key_points(detailed, design_info=None):
     return records
 
 
+def _marker_callout(marker):
+    """Vertical-view label. Depth is MD; End of Nudge and EOB keep inc and BUR."""
+    md_txt = f"{_fmt(marker['md'])} m MD"
+    name = marker["name"]
+    if name not in ("End of Nudge", "EOB"):
+        return f"{name} @ {md_txt}"
+    inc = marker["inc"]
+    bur = marker["bur"]
+    if name == "End of Nudge" and marker.get("nudge_inc") not in (None, ""):
+        inc = marker["nudge_inc"]
+    if name == "End of Nudge" and marker.get("nudge_bur") not in (None, ""):
+        bur = marker["nudge_bur"]
+    if name == "EOB" and marker.get("final_inc") not in (None, ""):
+        inc = marker["final_inc"]
+    if name == "EOB" and marker.get("main_bur") not in (None, ""):
+        bur = marker["main_bur"]
+    return f"{name} @ {md_txt}, Inc {_fmt(inc, 1)}°, BUR {_fmt(bur, 2)}°/30m"
+
+
+def _pad_bbox(box, px, py):
+    return Bbox.from_extents(box.x0 - px, box.y0 - py, box.x1 + px, box.y1 + py)
+
+
+def _bbox_overlap(a, b):
+    width = min(a.x1, b.x1) - max(a.x0, b.x0)
+    height = min(a.y1, b.y1) - max(a.y0, b.y0)
+    if width <= 0 or height <= 0:
+        return 0.0
+    return width * height
+
+
+def _place_vertical_callouts(fig, ax, markers):
+    """Keep callouts off the axis tick labels and off each other."""
+    if not markers:
+        return
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    axes_box = ax.get_window_extent(renderer)
+    blocked = []
+    for tick in list(ax.get_xticklabels()) + list(ax.get_yticklabels()):
+        if tick.get_text():
+            blocked.append(_pad_bbox(tick.get_window_extent(renderer), 8, 10))
+    legend = ax.get_legend()
+    if legend is not None:
+        blocked.append(_pad_bbox(legend.get_window_extent(renderer), 6, 6))
+
+    x0, x1 = ax.get_xlim()
+    span = max(abs(x1 - x0), 1.0)
+    lifts = (18, -22, 42, -46, 66, -70, 90, -94)
+    right_shifts = (34, 62, 92, 122)
+    left_shifts = (-40, -70, -100)
+
+    for marker in sorted(markers, key=lambda item: (item["tvd"], item["displacement"])):
+        text = _marker_callout(marker)
+        near_axis = float(marker["displacement"]) < span * 0.30
+        candidates = [(dx, dy) for dx in right_shifts for dy in lifts]
+        if not near_axis:
+            candidates.extend((dx, dy) for dx in left_shifts for dy in lifts)
+        chosen = None
+        chosen_box = None
+        chosen_score = None
+        for dx, dy in candidates:
+            ann = ax.annotate(
+                text,
+                xy=(marker["displacement"], marker["tvd"]),
+                xytext=(dx, dy),
+                textcoords="offset points",
+                fontsize=7,
+                ha="left" if dx >= 0 else "right",
+                va="center",
+                arrowprops=dict(arrowstyle="-", color="#444444", lw=0.6),
+                bbox=dict(boxstyle="round,pad=0.18", fc="white", ec="#777777", alpha=0.94),
+                zorder=7,
+                annotation_clip=False,
+            )
+            fig.canvas.draw()
+            box = ann.get_window_extent(renderer)
+            score = 0.0
+            for other in blocked:
+                score += _bbox_overlap(box, other) * 5.0
+            if box.x0 < axes_box.x0 + 12:
+                score += 9000.0 + (axes_box.x0 + 12 - box.x0) * 40.0
+            if box.x1 > axes_box.x1 - 6:
+                score += 5000.0 + (box.x1 - (axes_box.x1 - 6)) * 12.0
+            if box.y0 < axes_box.y0 + 4 or box.y1 > axes_box.y1 - 4:
+                score += 3500.0
+            # A callout in the left part of the plot must clear the tick row, not only the tick text.
+            if box.x0 < axes_box.x0 + axes_box.width * 0.42:
+                center_y = 0.5 * (box.y0 + box.y1)
+                for other in blocked:
+                    if other.x1 > axes_box.x0 + 2:
+                        continue
+                    tick_y = 0.5 * (other.y0 + other.y1)
+                    if abs(center_y - tick_y) < 14:
+                        score += 900.0
+            if chosen is None or score < chosen_score:
+                if chosen is not None:
+                    chosen.remove()
+                chosen = ann
+                chosen_box = box
+                chosen_score = score
+            else:
+                ann.remove()
+            if score == 0.0:
+                break
+        if chosen is not None and chosen_box is not None:
+            blocked.append(_pad_bbox(chosen_box, 5, 5))
+
+
 def _plot_new_well(p3_detailed, markers=None):
-    fig, ax = plt.subplots(figsize=(7.0, 8.0))
+    fig, ax = plt.subplots(figsize=(7.2, 8.0))
     ax.plot(p3_detailed["Displacement"], p3_detailed["TVD"], linewidth=2.5, color="#ff4b4b", label="New Well")
     target_tvd = float(p3_detailed["TVD"].iloc[-1])
     target_disp = float(p3_detailed["Displacement"].iloc[-1])
     ax.scatter([target_disp], [target_tvd], marker="x", s=90, linewidths=2, color="#19d3c5", label="Target")
     chart_markers = [m for m in (markers or []) if m["name"] not in ("Surface", "TD")]
-    for i, marker in enumerate(chart_markers):
-        inc = marker["nudge_inc"] if marker["name"] == "End of Nudge" and marker.get("nudge_inc") not in (None, "") else marker["inc"]
-        bur = marker["nudge_bur"] if marker["name"] == "End of Nudge" and marker.get("nudge_bur") not in (None, "") else marker["bur"]
-        if marker["name"] == "EOB" and marker.get("final_inc") not in (None, ""):
-            inc = marker["final_inc"]
-        if marker["name"] == "EOB" and marker.get("main_bur") not in (None, ""):
-            bur = marker["main_bur"]
-        if marker["name"] == "End of Nudge":
-            text = f"End of Nudge\n{_fmt(inc, 2)}° / BUR {_fmt(bur, 2)} deg/30m"
-        elif marker["name"] == "EOB":
-            text = f"EOB\n{_fmt(inc, 2)}° / BUR {_fmt(bur, 2)} deg/30m"
-        else:
-            text = marker["name"]
-        side = 1 if i % 2 == 0 else -1
-        lift = 16 if (i // 2) % 2 == 0 else -28
+    for marker in chart_markers:
         ax.scatter([marker["displacement"]], [marker["tvd"]], s=36, color="#222222", zorder=6)
-        ax.annotate(
-            text,
-            xy=(marker["displacement"], marker["tvd"]),
-            xytext=(16 * side, lift),
-            textcoords="offset points",
-            fontsize=7,
-            ha="left" if side > 0 else "right",
-            va="bottom",
-            arrowprops=dict(arrowstyle="-", color="#444444", lw=0.6),
-            bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="#777777", alpha=0.92),
-            zorder=7,
-        )
     max_tvd = max(float(p3_detailed["TVD"].max()), target_tvd, 1.0)
     max_disp = max(float(p3_detailed["Displacement"].max()), target_disp, 1.0)
     # Add a small margin so the full trajectory is never clipped by the axes.
     y_top = max_tvd * 1.04
-    x_right = max_disp * 1.04
+    x_right = max_disp * 1.12
     # Keep a small left-side margin so the vertical section does not sit directly on the Y-axis.
     ax.set_xlim(-50, x_right)
     ax.set_ylim(y_top, 0)
@@ -397,6 +481,7 @@ def _plot_new_well(p3_detailed, markers=None):
     ax.grid(True, linestyle=":", alpha=0.65)
     ax.legend(loc="upper right")
     fig.tight_layout()
+    _place_vertical_callouts(fig, ax, chart_markers)
     return fig
 
 
