@@ -451,11 +451,16 @@ def nearest_survey_point(detailed, design_target):
 
 
 def _markers_with_target(markers, target_point):
-    """Insert the interpolated target immediately before TD when it is not TD."""
+    """Insert the design target immediately before TD.
+
+    The row is omitted only when the target MD is the TD station itself
+    (within 0.01 m). A target a few tenths of a metre short of TD, such as
+    2,099.76 m against a 2,100 m TD, is still listed.
+    """
     if target_point is None:
         return markers
     td_md = next((marker["md"] for marker in markers if marker["name"] == "TD"), None)
-    if td_md is not None and abs(float(target_point["md"]) - float(td_md)) <= 0.5:
+    if td_md is not None and abs(float(target_point["md"]) - float(td_md)) <= 0.01:
         return markers
     rows = []
     placed = False
