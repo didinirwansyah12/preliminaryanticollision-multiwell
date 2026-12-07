@@ -178,12 +178,211 @@ def _figure_to_rl(fig, width_mm=175):
     return img
 
 
-def _plot_new_well(p3_detailed):
+def _new_well_legend(subject_name):
+    name = str(subject_name or "").strip()
+    if not name or name.lower() == "new well":
+        return "New Well"
+    return f"New Well - {name}"
+
+
+def _dogleg_deg(inc1, azi1, inc2, azi2):
+    i1 = math.radians(float(inc1))
+    i2 = math.radians(float(inc2))
+    da = math.radians(((float(azi2) - float(azi1) + 180.0) % 360.0) - 180.0)
+    value = math.cos(i1) * math.cos(i2) + math.sin(i1) * math.sin(i2) * math.cos(da)
+    value = max(-1.0, min(1.0, value))
+    return math.degrees(math.acos(value))
+
+
+def _consecutive_bur(df):
+    """Dogleg severity in deg/30 m. The first station is 0, matching DLS."""
+    inc = pd.to_numeric(df["Inclination"], errors="coerce").fillna(0.0).to_numpy()
+    azi = pd.to_numeric(df["Azimuth"], errors="coerce").fillna(0.0).to_numpy()
+    md = pd.to_numeric(df["MD"], errors="coerce").fillna(0.0).to_numpy()
+    out = np.zeros(len(df), dtype=float)
+    for i in range(1, len(df)):
+        delta_md = float(md[i] - md[i - 1])
+        if delta_md <= 1e-9:
+            continue
+        out[i] = _dogleg_deg(inc[i - 1], azi[i - 1], inc[i], azi[i]) / delta_md * 30.0
+    return out
+
+
+def _row_bur(df, index, fallback=None):
+    if fallback is not None and np.isfinite(float(fallback)):
+        return float(fallback)
+    for col in ("BUR", "DLS"):
+        if col in df.columns:
+            value = pd.to_numeric(df.loc[index, col], errors="coerce")
+            if pd.notna(value):
+                return float(value)
+    return 0.0
+
+
+def _nearest_index(df, md):
+    if md is None or (isinstance(md, float) and not np.isfinite(md)):
+        return None
+    return int((pd.to_numeric(df["MD"], errors="coerce") - float(md)).abs().idxmin())
+
+
+def _build_segments(inc):
+    """Contiguous stations where inclination is clearly increasing."""
+    inc = np.asarray(inc, dtype=float)
+    delta = np.diff(inc, prepend=inc[0])
+    building = delta > 0.2
+    segments = []
+    start = None
+    for i, is_build in enumerate(building):
+        if is_build and start is None:
+            start = i
+        elif not is_build and start is not None:
+            if i - start >= 2:
+                segments.append((start, i - 1))
+            start = None
+    if start is not None and len(inc) - start >= 2:
+        segments.append((start, len(inc) - 1))
+    cleaned = []
+    for a, b in segments:
+        begin = a - 1 if a > 0 and inc[a - 1] < inc[a] - 0.05 else a
+        cleaned.append((max(0, begin), b))
+    return cleaned
+
+
+def _trajectory_key_points(detailed, design_info=None):
+    """Surface, nudge, KOP, EOB and TD rows for the vertical section and summary.
+
+    Planned design depths are used when the well was calculated in the app.
+    Otherwise the stations are read from the survey: a shallow build followed
+    by a hold and a second build is a nudge, and a single build is KOP to EOB.
+    """
+    df = detailed.sort_values("MD").reset_index(drop=True)
+    info = design_info or {}
+    points = {}
+
+    def put(name, idx):
+        if idx is None:
+            return
+        points[name] = int(idx)
+
+    if "Parameter" in df.columns:
+        labels = df["Parameter"].astype(str)
+        nudge_rows = df.index[labels.eq("Nudge")].tolist()
+        build_rows = df.index[labels.eq("Build")].tolist()
+        if nudge_rows:
+            put("Start Nudge", nudge_rows[0])
+            put("End of Nudge", nudge_rows[-1])
+        if build_rows:
+            put("KOP", build_rows[0])
+            put("EOB", build_rows[-1])
+
+    for name, key in (
+        ("Start Nudge", "nudge_start_md"),
+        ("End of Nudge", "nudge_end_md"),
+        ("KOP", "kop"),
+        ("EOB", "eob"),
+    ):
+        found = _nearest_index(df, info.get(key))
+        if found is not None:
+            put(name, found)
+
+    if "KOP" not in points or "EOB" not in points:
+        inc = pd.to_numeric(df["Inclination"], errors="coerce").fillna(0.0).to_numpy()
+        segments = _build_segments(inc)
+        if len(segments) >= 2:
+            gap = inc[segments[0][1]:segments[1][0] + 1]
+            held = len(gap) == 0 or float(np.max(gap) - np.min(gap)) < 1.5
+            if held:
+                put("Start Nudge", points.get("Start Nudge", segments[0][0]))
+                put("End of Nudge", points.get("End of Nudge", segments[0][1]))
+                put("KOP", points.get("KOP", segments[1][0]))
+                put("EOB", points.get("EOB", segments[1][1]))
+            else:
+                put("KOP", points.get("KOP", segments[-1][0]))
+                put("EOB", points.get("EOB", segments[-1][1]))
+        elif len(segments) == 1:
+            put("KOP", points.get("KOP", segments[0][0]))
+            put("EOB", points.get("EOB", segments[0][1]))
+
+    order = ["Surface", "Start Nudge", "End of Nudge", "KOP", "EOB", "TD"]
+    rows = [("Surface", 0), ("TD", len(df) - 1)]
+    for name in ("Start Nudge", "End of Nudge", "KOP", "EOB"):
+        if name in points:
+            rows.append((name, points[name]))
+    rows.sort(key=lambda item: order.index(item[0]))
+
+    nudge_bur = info.get("nudge_bur")
+    main_bur = info.get("bur")
+    records = []
+    for name, idx in rows:
+        row = df.loc[idx]
+        if name == "End of Nudge":
+            bur = _row_bur(df, idx, nudge_bur)
+        elif name == "EOB" and main_bur is not None:
+            bur = float(main_bur)
+        elif name == "EOB" and "KOP" in points:
+            span = df.loc[points["KOP"]:idx]
+            col = "BUR" if "BUR" in span.columns else ("DLS" if "DLS" in span.columns else None)
+            if col:
+                vals = pd.to_numeric(span[col], errors="coerce").dropna()
+                vals = vals[vals > 0.05]
+                bur = float(vals.median()) if not vals.empty else _row_bur(df, idx)
+            else:
+                bur = _row_bur(df, idx)
+        else:
+            bur = _row_bur(df, idx)
+        records.append({
+            "name": name,
+            "md": float(row["MD"]),
+            "inc": float(row["Inclination"]),
+            "azimuth": float(row["Azimuth"]),
+            "tvd": float(row["TVD"]),
+            "northing": float(row["Northing"]) if "Northing" in df.columns else float("nan"),
+            "easting": float(row["Easting"]) if "Easting" in df.columns else float("nan"),
+            "displacement": float(row["Displacement"]) if "Displacement" in df.columns else float("nan"),
+            "bur": float(bur),
+            "nudge_bur": None if nudge_bur is None else float(nudge_bur),
+            "main_bur": None if main_bur is None else float(main_bur),
+            "nudge_inc": info.get("nudge_inc"),
+            "final_inc": info.get("target_inc"),
+        })
+    return records
+
+
+def _plot_new_well(p3_detailed, markers=None):
     fig, ax = plt.subplots(figsize=(7.0, 8.0))
     ax.plot(p3_detailed["Displacement"], p3_detailed["TVD"], linewidth=2.5, color="#ff4b4b", label="New Well")
     target_tvd = float(p3_detailed["TVD"].iloc[-1])
     target_disp = float(p3_detailed["Displacement"].iloc[-1])
     ax.scatter([target_disp], [target_tvd], marker="x", s=90, linewidths=2, color="#19d3c5", label="Target")
+    chart_markers = [m for m in (markers or []) if m["name"] not in ("Surface", "TD")]
+    for i, marker in enumerate(chart_markers):
+        inc = marker["nudge_inc"] if marker["name"] == "End of Nudge" and marker.get("nudge_inc") not in (None, "") else marker["inc"]
+        bur = marker["nudge_bur"] if marker["name"] == "End of Nudge" and marker.get("nudge_bur") not in (None, "") else marker["bur"]
+        if marker["name"] == "EOB" and marker.get("final_inc") not in (None, ""):
+            inc = marker["final_inc"]
+        if marker["name"] == "EOB" and marker.get("main_bur") not in (None, ""):
+            bur = marker["main_bur"]
+        if marker["name"] == "End of Nudge":
+            text = f"End of Nudge\n{_fmt(inc, 2)}° / BUR {_fmt(bur, 2)} deg/30m"
+        elif marker["name"] == "EOB":
+            text = f"EOB\n{_fmt(inc, 2)}° / BUR {_fmt(bur, 2)} deg/30m"
+        else:
+            text = marker["name"]
+        side = 1 if i % 2 == 0 else -1
+        lift = 16 if (i // 2) % 2 == 0 else -28
+        ax.scatter([marker["displacement"]], [marker["tvd"]], s=36, color="#222222", zorder=6)
+        ax.annotate(
+            text,
+            xy=(marker["displacement"], marker["tvd"]),
+            xytext=(16 * side, lift),
+            textcoords="offset points",
+            fontsize=7,
+            ha="left" if side > 0 else "right",
+            va="bottom",
+            arrowprops=dict(arrowstyle="-", color="#444444", lw=0.6),
+            bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="#777777", alpha=0.92),
+            zorder=7,
+        )
     max_tvd = max(float(p3_detailed["TVD"].max()), target_tvd, 1.0)
     max_disp = max(float(p3_detailed["Displacement"].max()), target_disp, 1.0)
     # Add a small margin so the full trajectory is never clipped by the axes.
@@ -201,12 +400,13 @@ def _plot_new_well(p3_detailed):
     return fig
 
 
-def _plot_plan_new_vs_offset(offset_result, p3_detailed, color_map, surface_e, surface_n, target_e, target_n):
+def _plot_plan_new_vs_offset(offset_result, p3_detailed, color_map, surface_e, surface_n, target_e, target_n, subject_name=""):
     fig, ax = plt.subplots(figsize=(8, 7))
+    legend_name = _new_well_legend(subject_name)
     for well, odf in offset_result.groupby("Well"):
         ax.plot(odf["X"] - surface_e, odf["Y"] - surface_n,
                 linewidth=1.8, color=color_map.get(str(well)), label=str(well))
-    ax.plot(p3_detailed["E+"], p3_detailed["N+"], linewidth=3, color="#ff4b4b", label="New Well")
+    ax.plot(p3_detailed["E+"], p3_detailed["N+"], linewidth=3, color="#ff4b4b", label=legend_name)
     ax.scatter([0], [0], color="#2ecc71", s=50, label="New Well Surface")
     ax.scatter([target_e - surface_e], [target_n - surface_n], color="#19d3c5", marker="x", s=90, linewidths=2, label="Target")
     ax.set_title("PLAN VIEW — NEW WELL vs OFFSET WELLS", fontweight="bold")
@@ -827,7 +1027,7 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
     story.append(Paragraph(
         f"The preliminary anti-collision screening identified <b>{critical['Offset Well']}</b> as the critical offset well, "
         f"with a minimum center-to-center distance of <b>{_fmt(critical['Center Distance (m)'])} m</b> at approximately "
-        f"<b>{_fmt(critical['TVDSS (m)'])} m TVDSS</b>. The corresponding minimum separation factor is "
+        f"<b>{_fmt(critical['New Well MD (m)'])} m MD of the subject well</b>. The corresponding minimum separation factor is "
         f"<b>{_fmt(critical['Separation Factor'])}</b>, classified as <b>{status_summary}</b> under the assumed positional uncertainty model.",
         styles["Bodyx"]
     ))
@@ -857,8 +1057,7 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
             ["Final Inclination", f"{_fmt(last['Inclination'])}°"],
             ["Final Azimuth", f"{_fmt(last['Azimuth'])}°"],
         ]
-        if project.get("trajectory_source"):
-            traj.insert(1, ["Trajectory source", str(project["trajectory_source"])])
+        traj.insert(1, ["Subject Well Name", new_well_name])
         if project.get("dor") not in (None, "", "—"):
             traj.append(["Drop rate (DOR)", f"{_fmt(project.get('dor'))} deg/30m"])
         if project.get("final_inc") not in (None, "", "—"):
@@ -867,7 +1066,29 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
             traj.append(["Nudging", str(project["nudge"])])
         story.append(_pdf_table(traj, widths=[65*mm, 85*mm], font_size=8))
         story.append(Spacer(1, 5*mm))
-        story.append(_figure_to_rl(_plot_new_well(p3_detailed), width_mm=115))
+        markers = _trajectory_key_points(p3_detailed, project.get("design_markers"))
+        story.append(_figure_to_rl(_plot_new_well(p3_detailed, markers), width_mm=115))
+        story.append(Spacer(1, 4*mm))
+        story.append(Paragraph("Well Survey Summary", styles["H2x"]))
+        summary_header = ["Point", "MD", "Inc", "Azimuth", "TVD", "Northing", "Easting", "Displacement", "BUR"]
+        summary_rows = [summary_header]
+        for marker in markers:
+            summary_rows.append([
+                marker["name"],
+                _fmt(marker["md"]),
+                _fmt(marker["inc"]),
+                _fmt(marker["azimuth"]),
+                _fmt(marker["tvd"]),
+                _fmt(marker["northing"]),
+                _fmt(marker["easting"]),
+                _fmt(marker["displacement"]),
+                _fmt(marker["bur"]),
+            ])
+        story.append(_pdf_table(
+            summary_rows,
+            widths=[28*mm, 16*mm, 14*mm, 16*mm, 16*mm, 24*mm, 22*mm, 24*mm, 16*mm],
+            font_size=7,
+        ))
 
     # 3. New Well vs Offset Wells
     story.append(PageBreak())
@@ -878,7 +1099,12 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
         target_e = float(project.get("target_e", p3_detailed["Easting"].iloc[-1]))
         target_n = float(project.get("target_n", p3_detailed["Northing"].iloc[-1]))
         cmap = build_well_color_map(result)
-        story.append(_figure_to_rl(_plot_plan_new_vs_offset(result, p3_detailed, cmap, surface_e, surface_n, target_e, target_n), width_mm=165))
+        story.append(_figure_to_rl(
+            _plot_plan_new_vs_offset(
+                result, p3_detailed, cmap, surface_e, surface_n, target_e, target_n, new_well_name,
+            ),
+            width_mm=165,
+        ))
 
     # 4. Positional Uncertainty Assumption
     story.append(PageBreak())
@@ -1020,7 +1246,7 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
     ], widths=[65*mm, 85*mm], font_size=8.5, status_col=1))
     story.append(Spacer(1, 4*mm))
     story.append(Paragraph(
-        f"The preliminary anti-collision screening identifies <b>{critical['Offset Well']}</b> as the critical offset well. The minimum CtC is <b>{_fmt(critical['Center Distance (m)'])} m</b> at approximately <b>{_fmt(critical['TVDSS (m)'])} m TVDSS</b>, with a minimum SF of <b>{_fmt(critical['Separation Factor'])}</b> under the stated positional uncertainty assumptions.",
+        f"The preliminary anti-collision screening identifies <b>{critical['Offset Well']}</b> as the critical offset well. The minimum CtC is <b>{_fmt(critical['Center Distance (m)'])} m</b> at approximately <b>{_fmt(critical['New Well MD (m)'])} m MD of the subject well</b>, with a minimum SF of <b>{_fmt(critical['Separation Factor'])}</b> under the stated positional uncertainty assumptions.",
         styles["Bodyx"]
     ))
     story.append(Paragraph(
@@ -1038,12 +1264,35 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
         ))
         if not p3_detailed.empty:
             story.append(Paragraph("Attachment A — New Well Detailed Survey", styles["H2x"]))
-            cols = [c for c in ["MD", "TVD", "TVDSS", "Inclination", "Azimuth", "N+", "E+", "Northing", "Easting", "Displacement", "DLS"] if c in p3_detailed.columns]
-            head = [Paragraph(c.replace(" ", "<br/>") if c in ["Northing", "Easting", "Displacement"] else c, styles["TableHeaderWrap"]) for c in cols]
+            survey_attach = p3_detailed.copy()
+            bur_values = _consecutive_bur(survey_attach)
+            if "BUR" in survey_attach.columns:
+                existing = pd.to_numeric(survey_attach["BUR"], errors="coerce")
+                if existing.notna().any():
+                    bur_values = np.array(existing.fillna(0.0), dtype=float, copy=True)
+                    bur_values[0] = 0.0
+            elif "DLS" in survey_attach.columns:
+                existing = pd.to_numeric(survey_attach["DLS"], errors="coerce")
+                if existing.notna().any():
+                    bur_values = np.array(existing.fillna(0.0), dtype=float, copy=True)
+                    bur_values[0] = 0.0
+            survey_attach["BUR"] = bur_values
+            cols = [c for c in ["MD", "TVD", "TVDSS", "Inclination", "Azimuth", "N+", "E+", "Northing", "Easting", "Displacement", "BUR", "DLS"] if c in survey_attach.columns]
+            if "Displacement" in cols and "BUR" in cols:
+                cols.remove("BUR")
+                cols.insert(cols.index("Displacement") + 1, "BUR")
+            head = cols
             rows = [head]
-            for _, r in p3_detailed[cols].iterrows():
-                rows.append([_fmt(r[c]) if isinstance(r[c], (int,float,np.integer,np.floating)) else str(r[c]) for c in cols])
-            widths = [15*mm] * len(cols)
+            for _, r in survey_attach[cols].iterrows():
+                rows.append([_fmt(r[c]) if isinstance(r[c], (int, float, np.integer, np.floating)) else str(r[c]) for c in cols])
+            usable = 174 * mm
+            weights = {
+                "MD": 13, "TVD": 13, "TVDSS": 14, "Inclination": 16, "Azimuth": 14,
+                "N+": 11, "E+": 11, "Northing": 18, "Easting": 16, "Displacement": 18,
+                "BUR": 12, "DLS": 12,
+            }
+            raw = [weights.get(c, 14) for c in cols]
+            widths = [usable * w / sum(raw) for w in raw]
             story.append(_pdf_table(rows, widths=widths, font_size=5.0, tight=True))
 
         if not result.empty:
@@ -1070,7 +1319,7 @@ def generate_pdf_report(project, result, p3_detailed, uncertainty_result, phase3
         canvas.setStrokeColor(colors.HexColor("#B8B8B8")); canvas.setLineWidth(0.5)
         canvas.line(16*mm, h - 22*mm, w - 16*mm, h - 22*mm)
         canvas.setFont("Helvetica", 7.5); canvas.setFillColor(colors.HexColor("#555555"))
-        canvas.drawString(16*mm, 9*mm, f"Report Date: {generated}")
+        canvas.drawString(16*mm, 9*mm, f"Subject Well: {new_well_name}")
         canvas.drawCentredString(w / 2.0, 9*mm, str(field))
         canvas.drawRightString(w - 16*mm, 9*mm, f"Page {canvas._pageNumber} of {page_count}")
         canvas.restoreState()
@@ -2203,11 +2452,14 @@ if "p3_summary" in st.session_state and "p3_geom" in st.session_state:
                     alpha=0.75,
                 )
 
+            subject_legend = _new_well_legend(
+                st.session_state.get("analysis_subject") or st.session_state.get("project_new_well")
+            )
             ax_cp.plot(
                 p3_detailed["E+"],
                 p3_detailed["N+"],
                 linewidth=3.0,
-                label="New Well",
+                label=subject_legend,
                 zorder=5,
             )
             ax_cp.scatter(
@@ -2290,10 +2542,10 @@ if "p3_summary" in st.session_state and "p3_geom" in st.session_state:
                     y=p3_detailed["N+"].astype(float),
                     z=(p3_detailed["TVDSS"] - new_surface_z).astype(float),
                     mode="lines",
-                    name="New Well",
+                    name=subject_legend,
                     line=dict(width=7, color="#ff4b4b"),
                     hovertemplate=(
-                        "New Well<br>"
+                        f"{subject_legend}<br>"
                         "MD: %{customdata[0]:.2f} m<br>"
                         "ΔEasting: %{x:.2f} m<br>"
                         "ΔNorthing: %{y:.2f} m<br>"
@@ -2347,7 +2599,7 @@ if "p3_summary" in st.session_state and "p3_geom" in st.session_state:
                     font=dict(size=11),
                     bgcolor="rgba(0,0,0,0)",
                     borderwidth=0,
-                    entrywidth=95,
+                    entrywidth=160,
                     itemsizing="constant",
                 ),
                 scene=dict(
@@ -3022,6 +3274,7 @@ if "result" in st.session_state and "p3_detailed" in st.session_state:
                         "dor": p3_saved_inputs.get("DOR (deg/30m)", ""),
                         "final_inc": p3_saved_inputs.get("Final Inclination (deg)", ""),
                         "nudge": p3_saved_inputs.get("Nudging", ""),
+                        "design_markers": st.session_state.get("p3_info") or {},
                     }
                     # New Well trajectory values used by the report.
                     if not p3_detailed.empty:
