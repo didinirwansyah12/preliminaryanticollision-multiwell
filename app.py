@@ -660,17 +660,21 @@ def _callout_inc_bur(marker):
 
 
 def _marker_callout(marker):
-    """Name on the first line, then MD, inc, azimuth and BUR on the lines below.
+    """Name on the first line, then only the fields that belong on that marker.
 
-    Azimuth is the station azimuth. The same three-line layout is used for
-    every callout so a long single line does not run out of the left margin.
+    Start Nudge is MD only. KOP is MD, inclination and azimuth. End of Nudge
+    and EOB add BUR, using the nudge rate or the main build rate respectively.
     """
+    name = marker["name"]
+    md_txt = f"MD {_fmt(marker['md'])} m"
+    if name == "Start Nudge":
+        return f"{name}\n{md_txt}"
     inc, bur = _callout_inc_bur(marker)
-    return (
-        f"{marker['name']}\n"
-        f"MD {_fmt(marker['md'])} m, Inc {_fmt(inc, 1)}°\n"
-        f"Azi {_fmt(marker['azimuth'])}°, BUR {_fmt(bur, 2)}°/30m"
-    )
+    inc_line = f"{md_txt}, Inc {_fmt(inc, 1)}°"
+    azi_line = f"Azi {_fmt(marker['azimuth'])}°"
+    if name == "KOP":
+        return f"{name}\n{inc_line}\n{azi_line}"
+    return f"{name}\n{inc_line}\n{azi_line}, BUR {_fmt(bur, 2)}°/30m"
 
 
 def _pad_bbox(box, px, py):
@@ -685,11 +689,12 @@ def _bbox_overlap(a, b):
     return width * height
 
 
-def _place_vertical_callouts(fig, ax, markers):
-    """Place every callout to the left of its point, clear of ticks and other labels.
+def _place_vertical_callouts(fig, ax, markers, target_xy=None):
+    """Place every callout to the right of its point.
 
-    Returns True when a label still crosses the left edge of the axes, so the
-    caller can widen that margin and try again.
+    Returns True when a label still crosses the right edge, so the caller can
+    widen that margin and try again. Labels also stay off each other, the
+    legend and the target marker.
     """
     if not markers:
         return False
@@ -704,10 +709,13 @@ def _place_vertical_callouts(fig, ax, markers):
             blocked.append(_pad_bbox(tick.get_window_extent(renderer), 8, 10))
     legend = ax.get_legend()
     if legend is not None:
-        blocked.append(_pad_bbox(legend.get_window_extent(renderer), 6, 6))
+        blocked.append(_pad_bbox(legend.get_window_extent(renderer), 8, 8))
+    if target_xy is not None:
+        tx, ty = ax.transData.transform(target_xy)
+        blocked.append(Bbox.from_extents(tx - 16, ty - 16, tx + 16, ty + 16))
 
-    gaps = (14, 28, 46, 68, 92)
-    lifts = (0, 28, -32, 58, -62, 88, -92, 118, -122)
+    gaps = (16, 30, 48, 70, 96)
+    lifts = (0, 26, -30, 54, -58, 84, -88, 114, -118)
     clipped = False
 
     for marker in sorted(markers, key=lambda item: (item["tvd"], item["displacement"])):
@@ -719,10 +727,10 @@ def _place_vertical_callouts(fig, ax, markers):
             ann = ax.annotate(
                 text,
                 xy=(marker["displacement"], marker["tvd"]),
-                xytext=(-gap, dy),
+                xytext=(gap, dy),
                 textcoords="offset points",
                 fontsize=7,
-                ha="right",
+                ha="left",
                 va="center",
                 arrowprops=dict(arrowstyle="-", color="#444444", lw=0.6),
                 bbox=dict(boxstyle="round,pad=0.18", fc="white", ec="#777777", alpha=0.94),
@@ -734,19 +742,12 @@ def _place_vertical_callouts(fig, ax, markers):
             score = 0.0
             for other in blocked:
                 score += _bbox_overlap(box, other) * 8.0
-            if box.x0 < axes_box.x0 + 4:
-                score += 12000.0 + (axes_box.x0 + 4 - box.x0) * 50.0
             if box.x1 > axes_box.x1 - 4:
-                score += 4000.0
+                score += 12000.0 + (box.x1 - (axes_box.x1 - 4)) * 50.0
+            if box.x0 < axes_box.x0 + 4:
+                score += 8000.0
             if box.y0 < axes_box.y0 + 3 or box.y1 > axes_box.y1 - 3:
                 score += 4000.0
-            center_y = 0.5 * (box.y0 + box.y1)
-            for other in blocked:
-                if other.x1 > axes_box.x0 + 2:
-                    continue
-                tick_y = 0.5 * (other.y0 + other.y1)
-                if abs(center_y - tick_y) < 12 and box.x0 < axes_box.x0 + axes_box.width * 0.45:
-                    score += 700.0
             if chosen is None or score < chosen_score:
                 if chosen is not None:
                     chosen.remove()
@@ -780,9 +781,8 @@ def _plot_new_well(p3_detailed, markers=None, subject_name="", target_point=None
     max_tvd = max(float(p3_detailed["TVD"].max()), target_tvd, 1.0)
     max_disp = max(float(p3_detailed["Displacement"].max()), target_disp, 1.0)
     y_top = max_tvd * 1.06
-    x_right = max(max_disp * 1.08, 1.0)
-    # Labels sit to the left of the well, so the negative-displacement margin has to hold them.
-    left = max(180.0, max_disp * 0.55)
+    # Labels sit to the right of each point, so the positive-displacement margin has to hold them.
+    right_pad = max(200.0, max_disp * 0.42)
     title_name = str(subject_name or "").strip()
     ax.set_title(f"Vertical View of {title_name}" if title_name else "Vertical View", fontweight="bold")
     ax.set_xlabel("Displacement (m)")
@@ -790,13 +790,15 @@ def _plot_new_well(p3_detailed, markers=None, subject_name="", target_point=None
     ax.grid(True, linestyle=":", alpha=0.65)
     ax.legend(loc="upper right")
     for _ in range(5):
-        ax.set_xlim(-left, x_right)
+        ax.set_xlim(-50, max_disp + right_pad)
         ax.set_ylim(y_top, 0)
         fig.tight_layout()
-        clipped = _place_vertical_callouts(fig, ax, chart_markers)
+        clipped = _place_vertical_callouts(
+            fig, ax, chart_markers, target_xy=(target_disp, target_tvd),
+        )
         if not clipped:
             break
-        left *= 1.45
+        right_pad *= 1.45
     return fig
 
 
